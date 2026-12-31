@@ -23,7 +23,9 @@ struct ReviewPanel: View {
             Text(verbatim: account.login.label).bold()
             Text(account.choice + " · 資料のみ · 編集・実行・外部ツールなし")
             if let root = account.root { Text(verbatim: root).foregroundStyle(.secondary) }
-            Text(account.reviewer == .claude
+            Text(account.reviewer == .codex
+                 ? "作業用の ChatGPT に送信し、通常の一覧と別に履歴を保存します。Codex が実行環境の情報を加える場合があります。"
+                 : account.reviewer == .claude
                  ? "Claude Code がログインメールや専用作業フォルダのパスを依頼に加える場合があります。"
                  : "Google に送信します。agy が会話履歴を保存し、独自のコンテキストを加える場合があります。")
                 .fixedSize(horizontal: false, vertical: true)

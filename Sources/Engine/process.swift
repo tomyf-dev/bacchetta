@@ -10,6 +10,7 @@ final class Child: @unchecked Sendable {
     private let output = Pipe()
     private var buffer = Data()
     private let writer = NSLock()
+    private var inputClosed = false
     private let stopped = NSLock()
     private var terminated = false
     private static let failed = Failure("子プロセスとの通信が途切れました。")
@@ -41,7 +42,10 @@ final class Child: @unchecked Sendable {
     }
 
     func finish() {
-        writer.withLock { try? input.fileHandleForWriting.close() }
+        writer.withLock {
+            inputClosed = true
+            try? input.fileHandleForWriting.close()
+        }
         let deadline = ContinuousClock.now + .seconds(2)
         while process.isRunning && .now < deadline { usleep(10_000) }
         stop()
@@ -50,7 +54,7 @@ final class Child: @unchecked Sendable {
     func send(_ object: [String: Any]) throws {
         writer.lock()
         defer { writer.unlock() }
-        guard !stopped.withLock({ terminated }) else { throw Child.failed }
+        guard !inputClosed, !stopped.withLock({ terminated }) else { throw Child.failed }
         var bytes = try JSONSerialization.data(withJSONObject: object)
         bytes.append(10)
         let fd = input.fileHandleForWriting.fileDescriptor

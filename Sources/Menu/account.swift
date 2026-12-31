@@ -49,9 +49,7 @@ struct AccountSummary: View {
                 Text(verbatim: account.login.label).lineLimit(1).truncationMode(.middle)
                 if let usage {
                     HStack {
-                        Text(kind == .grok
-                             ? (usage.extraDisabled ? "自動チャージは手動確認" : "支払い設定を確認してください")
-                             : (usage.extraDisabled ? "追加利用オフ" : "追加利用オフを確認できません"))
+                        Text(usage.indication(for: kind))
                             .foregroundStyle(usage.extraDisabled ? Color.secondary : Color.orange)
                         Spacer()
                         Text(usage.checked, format: .dateTime.month().day().hour().minute().second())
@@ -65,6 +63,16 @@ struct AccountSummary: View {
                     Text("利用枠は未取得です").foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+}
+
+private extension Usage {
+    func indication(for kind: Reviewer) -> String {
+        switch kind {
+        case .codex: extraDisabled ? "ChatGPT 通常枠" : "通常枠を確認できません"
+        case .grok: extraDisabled ? "自動チャージは手動確認" : "支払い設定を確認してください"
+        default: extraDisabled ? "追加利用オフ" : "追加利用オフを確認できません"
         }
     }
 }
@@ -90,37 +98,101 @@ private struct LimitRow: View {
 struct AccountPanel: View {
     @Bindable var model: MenuModel
 
+    private var codexSource: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(model.customCodex ? "単体版 Codex 0.180.0" : "Mac 版同梱の Codex", systemImage: "terminal")
+                    .help(model.binary)
+                Spacer()
+                Button(model.customCodex ? "同梱版に戻す" : "別の CLI を指定") {
+                    model.customCodex.toggle()
+                    model.binary = model.customCodex ? "" : CodexCLI.bundled
+                    model.feedback = nil
+                    model.login = nil
+                    model.codexOptions = [:]
+                }
+            }
+            if model.customCodex {
+                TextField("署名付き Codex CLI の絶対パス", text: $model.binary)
+                    .onChange(of: model.binary) {
+                        model.login = nil
+                        model.codexOptions = [:]
+                    }
+            }
+        }.disabled(model.working)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("公式 CLI とログイン").font(.headline)
                 if model.registration == nil {
                     switch model.reviewer {
+                    case .codex:
+                        Text("普段のチャットとは別に、作業用の ChatGPT アカウントを確認します。同じアカウントを使うと利用枠は共通です。")
+                        codexSource
                     case .claude: Text("Claude Code 2.1.354 にログインし、which claude の結果を貼り付けます。")
                     case .agy: Text("Antigravity CLI 1.6.7 で Google にログインし、which agy の結果を貼り付けます。確認時に本文のない会話を開き、プランを照合します。")
                     case .grok: Text("Grok Build 1.0.122 で xAI にログインし、which grok の結果を貼り付けます。登録後、同じログインで週次枠を照会します。API キーは使いません。")
                     }
-                    HStack {
-                        TextField("CLI の絶対パス", text: $model.binary)
-                            .onChange(of: model.binary) { model.login = nil }
-                        Button(model.working ? "確認中…" : "ログインを確認") { model.inspect() }
-                            .disabled(model.binary.isEmpty || model.working)
+                    if model.reviewer != .codex {
+                        HStack {
+                            TextField("CLI の絶対パス", text: $model.binary)
+                                .disabled(model.working)
+                                .onChange(of: model.binary) { model.login = nil }
+                            Button(model.working ? "確認中…" : "ログインを確認") { model.inspect() }
+                                .disabled(model.binary.isEmpty || model.working)
+                        }
+                    }
+                }
+                if model.reviewer == .codex {
+                    if model.signingIn != nil {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("ブラウザでログインを完了してください")
+                            Spacer()
+                            Button("中止") { model.cancelSignIn() }
+                        }
+                    } else if model.registration == nil {
+                        HStack {
+                            Button("作業用に ChatGPT でログイン") { model.signIn() }
+                            Button(model.working ? "確認中…" : "ログインを確認") { model.inspect() }
+                        }.disabled(model.binary.isEmpty || model.working)
+                        if model.login == nil {
+                            Text("初回はブラウザでログインします。作業用にログイン済みなら「ログインを確認」を押してください。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        HStack {
+                            Button(model.working ? "確認中…" : "ログインとモデルを再確認") { model.inspect() }
+                            Button("同じアカウントで再ログイン") { model.signIn() }
+                        }.disabled(model.working || model.checking.contains(.codex))
                     }
                 }
                 if let login = model.login {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: login.label).bold()
-                        Text(verbatim: login.binary).font(.caption).foregroundStyle(.secondary)
+                        if model.reviewer != .codex || model.registration != nil || model.customCodex {
+                            Text(verbatim: login.binary).font(.caption).foregroundStyle(.secondary)
+                        }
                     }.textSelection(.enabled)
                     Divider()
                     Text(model.reviewer == .grok ? "新しい X 検索の設定" : "新しいレビューの設定").font(.headline)
-                    Picker("モデル", selection: $model.model) {
-                        ForEach(model.reviewer.models, id: \.self) { Text($0.title) }
-                    }.onChange(of: model.model) { model.effort = model.model.efforts.isEmpty ? "" : "medium" }
-                    if model.model.efforts.isEmpty { Text("エフォート非対応") }
-                    else {
-                        Picker("エフォート", selection: $model.effort) {
-                            ForEach(model.model.efforts, id: \.self) { Text($0) }
+                    if !model.availableModels.isEmpty {
+                        Picker("モデル", selection: $model.model) {
+                            if !model.availableModels.contains(model.model) {
+                                Text(model.model.title + "（利用不可）").tag(model.model)
+                            }
+                            ForEach(model.availableModels, id: \.self) { Text($0.title) }
+                        }.onChange(of: model.model) { model.selectEffort() }
+                        if model.availableEfforts.isEmpty { Text("エフォート非対応") }
+                        else {
+                            Picker("エフォート", selection: $model.effort) {
+                                if !model.availableEfforts.contains(model.effort) {
+                                    Text("選択してください").tag(model.effort)
+                                }
+                                ForEach(model.availableEfforts, id: \.self) { Text($0) }
+                            }
                         }
                     }
                     if model.reviewer == .grok {
@@ -130,7 +202,9 @@ struct AccountPanel: View {
                             Link("Grok の支払い設定を開く", destination: url)
                         }
                     } else {
-                        Text(model.reviewer == .agy
+                        Text(model.reviewer == .codex
+                             ? "作業用の履歴とログインは Bacchetta の codex フォルダに保存します。通常枠や指定条件を確認できない場合は送信を保留します。"
+                             : model.reviewer == .agy
                              ? "Gemini の通常枠を使います。設定の不一致や上限到達時は保留し、別のモデルや追加クレジットに切り替えません。"
                              : "共通枠・対象の個別枠の上限や設定の不一致は保留し、別のモデルや追加利用に切り替えません。")
                             .font(.caption).foregroundStyle(.secondary)
@@ -149,6 +223,7 @@ struct AccountPanel: View {
                         Button(model.registration == nil ? "このアカウントで登録" : "新規依頼の設定を保存") {
                             model.save()
                         }.buttonStyle(.borderedProminent)
+                            .disabled(model.reviewer == .codex && !model.availableEfforts.contains(model.effort))
                     }.disabled(model.working || model.checking.contains(model.reviewer))
                     if let usage = model.usage {
                         Divider()

@@ -2,13 +2,14 @@ import Bridge
 import Foundation
 
 package enum Reviewer: String, CaseIterable, Codable, Sendable {
-    case claude, agy, grok
+    case claude, agy, grok, codex
 
     package var title: String {
         switch self {
         case .claude: "Claude Code"
         case .agy: "Antigravity"
         case .grok: "Grok"
+        case .codex: "Codex"
         }
     }
     package var models: [Model] { Model.allCases.filter { $0.reviewer == self } }
@@ -21,6 +22,14 @@ package enum Model: String, CaseIterable, Codable, Sendable {
     case sonnet = "claude-sonnet-5"
     case legacy = "claude-haiku-4-5-20251001"
 
+    // Reviewed model IDs from the supported App Server builds. Only options
+    // advertised for the signed-in account are offered and sent. GPT-5.5
+    // still advertises apply_patch and tool_search on durable threads.
+    case astra63 = "gpt-6.3-astra", sol62 = "gpt-6.2-sol", astra62 = "gpt-6.2-astra"
+    case terra61 = "gpt-6.1-terra", sol61 = "gpt-6.1-sol"
+    case astra6 = "gpt-6-astra", sol6 = "gpt-6-sol", luna6 = "gpt-6-luna"
+    case sol56 = "gpt-5.6-sol", terra56 = "gpt-5.6-terra", luna56 = "gpt-5.6-luna"
+
     case grok47 = "grok-4.7"
     case neon = "gemini-4-neon"
     case carbon = "gemini-4-carbon"
@@ -29,6 +38,8 @@ package enum Model: String, CaseIterable, Codable, Sendable {
 
     package var reviewer: Reviewer {
         switch self {
+        case .astra63, .sol62, .astra62, .terra61, .sol61, .astra6, .sol6, .luna6,
+             .sol56, .terra56, .luna56: .codex
         case .grok47: .grok
         case .neon, .carbon, .helium, .hydrogen: .agy
         case .haiku, .opus56, .sonnet56, .sonnet, .legacy: .claude
@@ -47,6 +58,7 @@ package enum Model: String, CaseIterable, Codable, Sendable {
         case .sonnet56: "Sonnet 5.6"
         case .sonnet: "Sonnet 5"
         case .legacy: "Haiku 4.5"
+        default: rawValue
         }
     }
     package var efforts: [String] {
@@ -65,7 +77,7 @@ package struct Login: Codable, Equatable, Sendable {
     package let organization: String
     package let plan: String
     package var label: String {
-        (organization.hasPrefix("g1-") || organization.hasPrefix("grok-")) ? "\(email) · \(plan)" : "\(email) · \(plan) · \(organization.prefix(8))"
+        (organization.hasPrefix("g1-") || organization.hasPrefix("grok-") || organization.hasPrefix("codex-")) ? "\(email) · \(plan)" : "\(email) · \(plan) · \(organization.prefix(8))"
     }
 }
 
@@ -97,7 +109,8 @@ package struct Registration: Codable, Equatable, Sendable {
     // The CLI can add account and machine context to its own request. Redact
     // echoes before writing either the turn or the denormalized latest result.
     func redacted(_ text: String, home: String, task: String) -> String {
-        let paths = [home + "/review-" + task, root, login.binary, home, NSHomeDirectory()]
+        let paths = [home + "/review-" + task, home + "/codex/work/" + task, root,
+                     login.binary, home, NSHomeDirectory()]
         var value = text
         for item in [login.email, login.organization] + paths.compactMap({ $0 }) where item.count > 2 {
             let forms = [item, item.replacingOccurrences(of: "/", with: "\\/"),

@@ -115,8 +115,13 @@ package final class Store: @unchecked Sendable {
             guard Set(args.keys) == ["key", "query"] else { throw Failure.invalid }
             reviewers = [.grok]
         case .pair:
-            guard args.keys.allSatisfy({ ["key", "text", "files", "diff"].contains($0) }) else { throw Failure.invalid }
-            reviewers = [.claude, .agy]
+            guard args.keys.allSatisfy({ ["key", "text", "files", "diff", "agents"].contains($0) }) else { throw Failure.invalid }
+            switch args["agents"] ?? "claude,agy" {
+            case "claude,agy": reviewers = [.claude, .agy]
+            case "claude,codex": reviewers = [.claude, .codex]
+            case "agy,codex": reviewers = [.agy, .codex]
+            default: throw Failure.invalid
+            }
         case .create:
             guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff"].contains($0) }),
                   let reviewer = Reviewer(rawValue: args["agent"] ?? ""), reviewer != .grok else { throw Failure.invalid }

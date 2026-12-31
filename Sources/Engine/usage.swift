@@ -129,8 +129,67 @@ package struct Usage: Sendable {
         extraDisabled = true
     }
 
+    // The backend's explicit ordinary-usage decision is independent of the
+    // displayed percentages. A missing window is not an exhausted window.
+    init(codex report: Object, plan: String) throws {
+        reviewer = .codex
+        let missing = Failure("Codex の通常枠と契約を照合できません。")
+        let bucket: Object
+        if let map = report["rateLimitsByLimitId"], !(map is NSNull) {
+            guard let value = (map as? Object)?["codex"] as? Object else { throw missing }
+            bucket = value
+        } else {
+            guard let value = report["rateLimits"] as? Object else { throw missing }
+            bucket = value
+        }
+        guard bucket["limitId"] as? String == "codex", bucket["planType"] as? String == plan else { throw missing }
+        var parsed = [Limit]()
+        for name in ["primary", "secondary"] {
+            guard let row = bucket[name], !(row is NSNull) else { continue }
+            guard let values = row as? Object else { throw missing }
+            func number(_ key: String) throws -> Double? {
+                guard let raw = values[key], !(raw is NSNull) else { return nil }
+                guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                      value.doubleValue.isFinite else { throw missing }
+                return value.doubleValue
+            }
+            let used = try number("usedPercent")
+            if let used, !(0...100).contains(used) { throw missing }
+            let reset = try number("resetsAt")
+            if let reset, !(1...253_402_300_799).contains(reset) { throw missing }
+            let title: String
+            if let duration = try number("windowDurationMins") {
+                guard (1...525_600).contains(duration), duration.rounded() == duration else { throw missing }
+                let minutes = Int(duration)
+                if minutes == 10_080 { title = "週" }
+                else if minutes.isMultiple(of: 60) { title = "\(minutes / 60)時間" }
+                else { title = "\(minutes)分" }
+            } else { title = name == "primary" ? "利用枠 1" : "利用枠 2" }
+            parsed.append(Limit(kind: name, model: nil, title: title, remaining: used.map { 100 - $0 },
+                                reset: reset.map { Date(timeIntervalSince1970: $0) }, severity: nil))
+        }
+        limits = parsed.isEmpty ? [Limit(kind: "codex", model: nil, title: "通常枠",
+                                         remaining: nil, reset: nil, severity: nil)] : parsed
+        let spend = bucket["spendControlReached"]
+        let reached = bucket["rateLimitReachedType"]
+        let credits = bucket["credits"]
+        let noPaidBalance = credits == nil || credits is NSNull ||
+            (flag((credits as? Object)?["hasCredits"], is: false) && flag((credits as? Object)?["unlimited"], is: false))
+        extraDisabled = flag(report["ordinaryUsageAllowed"], is: true) && noPaidBalance &&
+            (spend == nil || spend is NSNull || flag(spend, is: false)) && (reached == nil || reached is NSNull)
+    }
+
     func requireNormal(_ model: Model) throws {
         guard reviewer == model.reviewer else { throw Failure.invalid }
+        if reviewer == .codex {
+            guard !limits.contains(where: { $0.remaining == 0 }) else {
+                throw Failure("Codex の通常枠が上限に達しました。回復後に再開してください。")
+            }
+            guard extraDisabled else {
+                throw Failure("Codex の通常枠の利用可否、利用制限または追加クレジットの状態を確認してください。")
+            }
+            return
+        }
         if reviewer == .grok {
             guard let remaining = limits.first?.remaining else { throw Failure("Grok の週次枠の残量を確認できません。") }
             guard remaining > 0 else { throw Failure("Grok の週次枠が上限です。回復後に再開してください。") }

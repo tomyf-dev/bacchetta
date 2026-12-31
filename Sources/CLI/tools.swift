@@ -16,8 +16,8 @@ extension Tool {
             fields = [:]
             required = []
         case .create:
-            description = "指定担当に依頼し即時にIDを返す。claude・agy は設計案のみでも可。両方に同じ依頼をする場合は request_reviews を使う。送信はメニューで利用者が承認。mock はローカル模擬専用。"
-            fields = ["agent": "claude（登録済みの Claude Code）、agy（登録済みの Antigravity）または mock", "key": key, "text": text,
+            description = "指定担当に依頼し即時にIDを返す。claude・agy・codex は資料のみの静的レビュー。設計案だけでも可。2人に同じ依頼をする場合は request_reviews を使う。送信はメニューで利用者が承認。mock はローカル模擬専用。"
+            fields = ["agent": "claude（登録済みの Claude Code）、agy（登録済みの Antigravity）、codex（作業用の別会話）または mock", "key": key, "text": text,
                       "files": files, "diff": diff, "seconds": "mock 限定。作業秒数を文字列で指定。既定30、1〜3600、0は明示的な完了まで待機。"]
             required = ["agent", "key", "text"]
         case .search:
@@ -25,8 +25,9 @@ extension Tool {
             fields = ["key": key, "query": "検索語の AND 検索。空白区切り、フレーズは半角二重引用符。from:投稿者、since:YYYY-MM-DD（含む）、until:YYYY-MM-DD（含まない）を各1つまで。UTC。例 from:OpenAI Codex since:2025-05-01。検索条件以外の指示・履歴・ファイルは禁止。"]
             required = ["key", "query"]
         case .pair:
-            description = "Claude Code と Antigravity の両方に同じ設計案・指定資料・差分を依頼。資料を一度だけ取得し担当別のIDを即時に返す。メニューで個別に承認。各IDで結果と保留理由を確認し、回答は担当別に扱う。"
-            fields = ["key": key, "text": text, "files": files, "diff": diff]
+            description = "登録した2人に同じ設計案・指定資料・差分を依頼。資料を一度だけ取得し担当別のIDを即時に返す。メニューで個別に承認。各IDで結果と保留理由を確認し、回答は担当別に扱う。"
+            fields = ["key": key, "text": text, "files": files, "diff": diff,
+                      "agents": "依頼先の組。省略時は claude,agy。作業用の Codex を含めるときは明示する。"]
             required = ["key", "text"]
         case .list:
             description = "このチャットの依頼、進捗、未読を新しい順に返す。next があれば続きあり。"
@@ -50,7 +51,8 @@ extension Tool {
             required = ["id"]
         }
         var properties = fields.mapValues { ["type": "string", "description": $0] as [String: Any] }
-        if self == .create { properties["agent"]?["enum"] = ["mock", "claude", "agy"] }
+        if self == .create { properties["agent"]?["enum"] = ["mock", "claude", "agy", "codex"] }
+        if self == .pair { properties["agents"]?["enum"] = ["claude,agy", "claude,codex", "agy,codex"] }
         let schema: [String: Any] = [
             "type": "object", "properties": properties, "required": required, "additionalProperties": false,
         ]

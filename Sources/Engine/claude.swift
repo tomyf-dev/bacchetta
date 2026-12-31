@@ -167,10 +167,13 @@ final class Channel: Sendable {
     let session: String?
     let registration: Registration
     let acp: ACP?
+    let codex: CodexSession?
     let instruction: String
     static let mismatch = Failure("元の会話または実行条件を照合できません。別の会話には送信しません。")
 
-    init(child: Child, session: String?, registration: Registration, acp: ACP? = nil, instruction: String = "") {
+    init(child: Child, session: String?, registration: Registration, acp: ACP? = nil, instruction: String = "",
+         codex: CodexSession? = nil) {
+        self.codex = codex
         self.acp = acp
         self.instruction = instruction
         self.child = child
@@ -237,6 +240,7 @@ final class Channel: Sendable {
     }
 
     func send(_ turn: Turn) throws {
+        if let codex { try codex.send(turn); return }
         if let acp {
             guard let session else { throw Self.mismatch }
             try acp.send(turn, session: session, instruction: instruction)

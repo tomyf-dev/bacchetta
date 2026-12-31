@@ -38,7 +38,10 @@ def call(env, thread, name, args, error=False):
     assert not result.stderr
     init, tools, reply = map(json.loads, result.stdout.splitlines())
     assert init["result"]["protocolVersion"] == "2025-06-18"
-    assert name in {t["name"] for t in tools["result"]["tools"]}
+    definitions = {t["name"]: t["inputSchema"] for t in tools["result"]["tools"]}
+    assert name in definitions
+    assert "codex" in definitions["create_task"]["properties"]["agent"]["enum"]
+    assert "agy,codex" in definitions["request_reviews"]["properties"]["agents"]["enum"]
     assert reply["id"] == "test" and reply["result"]["isError"] == error
     text = reply["result"]["content"][0]["text"]
     return text if error else json.loads(text)
@@ -114,6 +117,7 @@ def exercise(root):
         rejected(env)
         assert invoke("A", "list_agents", {}) == {"agents": []}
         invoke(None, "list_agents", {}, error=True)
+        invoke("A", "create_task", dict(agent="codex", key="unregistered", text="確認"), error=True)
         invoke("A", "create_task", dict(agent="claude", key="a", text="確認"), error=True)
         for path, mode in [(home, 0o700), (endpoint, 0o600), (database, 0o600), (home / "app.lock", 0o600)]:
             assert stat.S_IMODE(path.stat().st_mode) == mode and path.stat().st_uid == os.geteuid()
@@ -287,6 +291,41 @@ def exercise(root):
             assert json.loads(state)["review"]["turns"][0]["materials"] == []
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
+    worker = dict(account, id=str(uuid.uuid4()), model="gpt-6.3-astra", effort="high",
+                  login=dict(binary="/test/codex", email="c@example.invalid", organization="codex-test", plan="pro"))
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO settings VALUES ('codex', ?)", (json.dumps(worker),))
+    review = dict(agent="codex", key="one", text="設計の確認", files="notes.md")
+    with running(env):
+        agents = invoke("parent", "list_agents", {})["agents"]
+        assert [a["agent"] for a in agents] == ["claude", "agy", "grok", "codex"]
+        assert "example.invalid" not in str(agents) and str(home) not in str(agents)
+        assert agents[-1]["model"] == worker["model"] and agents[-1]["effort"] == "high"
+        for key in ("approved", "session", "model", "seconds"):
+            invoke("parent", "create_task", dict(review, **{key: "invalid"}), error=True)
+        task = invoke("parent", "create_task", review)
+        assert invoke("parent", "create_task", review) == task
+        another = invoke("elsewhere", "create_task", review)
+        assert task["id"] != another["id"]
+        invoke("fork", "get_task", dict(id=task["id"]), error=True)
+        invoke("elsewhere", "append_task", dict(id=task["id"], key="two", text="再確認"), error=True)
+        invoke("parent", "append_task", dict(id=task["id"], key="two", text="旧版も確認"))
+        for selection in ("claude,codex", "agy,codex"):
+            pair_args = dict(key=selection.replace(",", "-"), agents=selection, text="設計", files="notes.md")
+            receipt = invoke("parent", "request_reviews", pair_args)
+            assert [row["agent"] for row in receipt["tasks"]] == selection.split(",")
+            assert invoke("parent", "request_reviews", pair_args) == receipt
+        for selection in ("codex", "grok,codex", "codex,codex"):
+            invoke("parent", "request_reviews", dict(key="bad", agents=selection, text="確認"), error=True)
+    with running(env):
+        assert invoke("parent", "create_task", review) == task
+        read = invoke("parent", "get_task", dict(id=task["id"]))
+        assert len(read["history"]) == 2 and read["task"]["waiting"]
+        assert "example.invalid" not in str(read) and str(project) not in str(read)
+        assert len(invoke("elsewhere", "get_task", dict(id=another["id"]))["history"]) == 1
+        assert not (home / "codex").exists()  # No CLI launch before approval.
+        assert len(invoke("parent", "list_tasks", {})["items"]) == 5
+
     endpoint.unlink()
     endpoint.write_text("keep")
     rejected(env)
@@ -326,4 +365,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
         exercise(Path(folder))
     assert not Path(folder).exists()
-    print("OK: stdio, socket, permissions, isolation, paired reviews, X search approval, replay, restart, no automatic retries")
+    print("OK: stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries")

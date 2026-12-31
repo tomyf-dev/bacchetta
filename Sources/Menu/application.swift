@@ -65,7 +65,25 @@ final class MenuModel {
     var expanded = false
     var comparisons: [String: String] = [:]
     var binary = ""
+    var customCodex = false
     var login: Login?
+    var signingIn: CodexCLI.SignIn?
+    private var cancelledLogin = false
+
+    func cancelSignIn() {
+        cancelledLogin = true
+        signingIn?.cancel()
+    }
+
+    var codexOptions: [Model: [String]] = [:]
+    var availableModels: [Model] {
+        reviewer == .codex ? reviewer.models.filter { codexOptions[$0] != nil } : reviewer.models
+    }
+    var availableEfforts: [String] { reviewer == .codex ? (codexOptions[model] ?? []) : model.efforts }
+
+    func selectEffort() {
+        effort = availableEfforts.contains("medium") ? "medium" : (availableEfforts.first ?? "")
+    }
     var root = ""
     var model = Model.haiku
     var effort = "medium"
@@ -147,28 +165,87 @@ final class MenuModel {
         reviewer = kind
         removing = false
         login = registration?.login
-        binary = login?.binary ?? ""
+        binary = login?.binary ?? (kind == .codex ? CodexCLI.bundled : "")
+        customCodex = kind == .codex && binary != CodexCLI.bundled
+        codexOptions = [:]
         root = registration?.root ?? ""
         model = registration?.model ?? (kind.models.first ?? .haiku)
         effort = registration?.effort ?? "medium"
         feedback = nil
         settings = true
+        if kind == .codex && registration != nil { inspect() }
+    }
+
+    func signIn() {
+        guard !working, reviewer == .codex, !checking.contains(.codex), !binary.isEmpty else { return }
+        guard !entries.contains(where: { $0.task.agent == Reviewer.codex.title &&
+            [.running, .checking, .verifying].contains($0.task.status) }) else {
+            feedback = "進行中の Codex の依頼を一時停止してからログインしてください。"
+            return
+        }
+        let path = binary
+        login = registration?.login
+        cancelledLogin = false
+        codexOptions = [:]
+        working = true
+        feedback = nil
+        Task {
+            defer { signingIn = nil; working = false }
+            do {
+                let flow = try await Task.detached { [store] in try CodexCLI(home: store.home).signIn(path) }.value
+                signingIn = flow
+                guard binary == path, NSWorkspace.shared.open(flow.url) else {
+                    flow.cancel()
+                    throw Failure("ログイン画面を開けません。")
+                }
+                try await Task.detached { try flow.finish() }.value
+                signingIn = nil
+                guard !cancelledLogin else { throw Failure.invalid }
+                try await inspectCodex(path)
+                if registration != nil { checkUsage(.codex) }
+            } catch {
+                feedback = cancelledLogin ? "ログインを中止しました。" : (error as? Failure ?? .offline).message
+            }
+        }
+    }
+
+    private func inspectCodex(_ path: String) async throws {
+        let found = try await Task.detached { [store] in try CodexCLI(home: store.home).identify(path) }.value
+        guard binary == path, reviewer == .codex, settings else { return }
+        guard registration == nil || registration?.login == found.login else {
+            throw Failure("登録した作業用のログインと異なります。元のログインを確認してください。")
+        }
+        login = found.login
+        codexOptions = found.options
+        if registration == nil, let first = availableModels.first {
+            model = first
+            selectEffort()
+        } else if !availableEfforts.contains(effort) {
+            feedback = "元のモデルまたはエフォートは現在選べません。新規依頼用に選び直してください。"
+        }
     }
 
     func inspect() {
         let path = binary
+        guard !working else { return }
         let kind = reviewer
-        login = nil
+        if registration == nil { login = nil }
+        if kind == .codex { codexOptions = [:] }
         working = true
         feedback = nil
         Task {
             defer { working = false }
             do {
-                let found = try await Task.detached { [store] in
+                if kind == .codex {
+                    try await inspectCodex(path)
+                    return
+                }
+                let found = try await Task.detached { [store] () throws -> Login in
                     switch kind {
-                    case .claude: try ClaudeCLI(home: store.home).identify(path)
-                    case .agy: try AntigravityCLI(home: store.home).identify(path)
-                    case .grok: try GrokCLI(home: store.home).identify(path)
+                    case .codex: throw Failure.invalid
+                    case .claude: return try ClaudeCLI(home: store.home).identify(path)
+                    case .agy: return try AntigravityCLI(home: store.home).identify(path)
+                    case .grok: return try GrokCLI(home: store.home).identify(path)
                     }
                 }.value
                 if binary == path && reviewer == kind && settings { login = found }
@@ -187,6 +264,7 @@ final class MenuModel {
                 binary = ""
                 root = ""
             } else {
+                guard reviewer != .codex || availableEfforts.contains(effort) else { throw Failure.invalid }
                 var value = registration ?? Registration(login: login, model: model, effort: effort, root: nil)
                 value.root = root.isEmpty ? nil : root
                 value.model = model
