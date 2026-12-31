@@ -46,6 +46,23 @@ private struct MenuApp: App {
 final class MenuModel {
     let store: Store
     @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored lazy var runner = Runner(store: store) { [weak self] in
+        Task { @MainActor [weak self] in self?.refresh() }
+    }
+    var registration: Registration?
+    var usage: Usage?
+    var usageFailure: String?
+    var working = false
+    var settings = false
+    var removing = false
+    var cancelling = false
+    var expanded = false
+    var comparisons: [String: String] = [:]
+    var binary = ""
+    var login: Login?
+    var root = ""
+    var model = Model.haiku
+    var effort = "medium"
     var filter = Panel.Filter.all
     var entries: [Entry] = []
     var selected: Entry?
@@ -54,14 +71,14 @@ final class MenuModel {
     var feedback: String?
     var drafts: [String: String] = [:]
     var unread: Int { entries.filter(\.task.unread).count }
-    var active: Int { entries.filter { $0.task.status != .completed }.count }
+    var active: Int { entries.filter { ![.completed, .cancelled].contains($0.task.status) || $0.task.waiting == true }.count }
 
     init(store: Store) { self.store = store }
 
     func start(_ listener: Listener) {
         listener.start { [store] call in
             let reply = store.respond(call)
-            if !reply.isError, call.tool != .list, call.tool != .detail {
+            if !reply.isError, call.tool != .agents, call.tool != .list, call.tool != .detail {
                 Task { @MainActor in
                     self.refresh()
                     if call.tool == .create || call.tool == .finish { self.schedule() }
@@ -99,12 +116,9 @@ final class MenuModel {
     func refresh() {
         do {
             entries = try store.entries()
-            if let selected {
-                let reply = try store.local(tool: .detail, id: selected.id)
-                detail = try JSONDecoder().decode(Job.self, from: Data(reply.text.utf8))
-            } else {
-                detail = nil
-            }
+            registration = try store.account()
+            usage = registration.flatMap { runner.report($0.id) }
+            detail = try selected.map { try store.job($0.id) }
             problem = nil
         } catch { storageError() }
     }
@@ -112,8 +126,95 @@ final class MenuModel {
     func select(_ entry: Entry?) {
         feedback = nil
         selected = entry
+        comparisons = [:]
+        cancelling = false
+        expanded = entry?.task.waiting == true
         detail = nil
         refresh()
+    }
+
+    func openSettings() {
+        removing = false
+        login = registration?.login
+        binary = login?.binary ?? ""
+        root = registration?.root ?? ""
+        model = registration?.model ?? .haiku
+        effort = registration?.effort ?? "medium"
+        feedback = nil
+        settings = true
+    }
+
+    func inspect() {
+        let path = binary
+        login = nil
+        working = true
+        feedback = nil
+        Task {
+            defer { working = false }
+            do {
+                let found = try await Task.detached { [store] in
+                    try ClaudeCLI(home: store.home).identify(path)
+                }.value
+                if binary == path { login = found }
+            } catch { feedback = (error as? Failure ?? .storage).message }
+        }
+    }
+
+    func save(remove: Bool = false) {
+        guard let login, !working else { return }
+        do {
+            if remove {
+                guard !entries.contains(where: { $0.task.agent == "Claude Code" && [.running, .checking].contains($0.task.status) })
+                else { throw Failure("実行中のレビューを一時停止してください。") }
+                try store.configure(nil)
+                self.login = nil
+                binary = ""
+                root = ""
+            } else {
+                var value = registration ?? Registration(login: login, model: model, effort: effort, root: nil)
+                value.root = root.isEmpty ? nil : root
+                value.model = model
+                value.effort = effort
+                try store.configure(value)
+            }
+            settings = false
+            feedback = nil
+            usageFailure = nil
+            refresh()
+            if !remove { checkUsage() }
+        } catch { feedback = (error as? Failure ?? .storage).message }
+    }
+
+    func checkUsage() {
+        guard let registration, !working else { return }
+        working = true
+        usageFailure = nil
+        Task {
+            defer { working = false }
+            do {
+                usage = try await Task.detached { [runner] in try runner.refresh(registration) }.value
+            } catch { usageFailure = (error as? Failure ?? .storage).message }
+        }
+    }
+
+    func approve(_ job: Job, message: String? = nil) {
+        guard selected?.id == job.id else { return }
+        do {
+            try runner.approve(job, message: message)
+            if message != nil { drafts[job.id] = nil }
+            feedback = nil
+            refresh()
+        } catch { feedback = (error as? Failure ?? .storage).message }
+    }
+
+    func stop(_ job: Job, cancel: Bool) {
+        guard selected?.id == job.id else { return }
+        do {
+            try runner.stop(job, cancel: cancel)
+            if cancel { drafts[job.id] = nil }
+            feedback = nil
+            refresh()
+        } catch { feedback = (error as? Failure ?? .storage).message }
     }
 
     func perform(_ tool: Tool, for job: Job) {

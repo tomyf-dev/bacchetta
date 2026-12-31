@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 APP = Path(sys.argv[1] if len(sys.argv) > 1 else ".build/Bacchetta.app").resolve() / "Contents"
 SERVICE = [APP / "MacOS/BacchettaMenu", "--headless"]
@@ -111,6 +112,9 @@ def exercise(root):
     assert not home.exists()
     with running(env):
         rejected(env)
+        assert invoke("A", "list_agents", {}) == {"agents": []}
+        invoke(None, "list_agents", {}, error=True)
+        invoke("A", "create_task", dict(agent="claude", key="a", text="確認"), error=True)
         for path, mode in [(home, 0o700), (endpoint, 0o600), (database, 0o600), (home / "app.lock", 0o600)]:
             assert stat.S_IMODE(path.stat().st_mode) == mode and path.stat().st_uid == os.geteuid()
         for bad in [None, 0, "", " "]:
@@ -169,6 +173,37 @@ def exercise(root):
         endpoint.chmod(0o666)
         invoke("A", "list_tasks", {}, error=True)
         endpoint.chmod(0o600)
+
+    # A synthetic local registration lets the packaged MCP exercise the approval boundary.
+    # The headless app has no action that can grant approval, so no CLI is launched.
+    project = root / "project"
+    project.mkdir()
+    (project / "notes.md").write_text("local-only fixture")
+    account = dict(id=str(uuid.uuid4()), model="claude-haiku-5-5", effort="low", root=str(project),
+                   login=dict(binary="/test/cli", email="test@example.invalid", organization="demo", plan="pro"))
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO settings VALUES ('claude', ?)", (json.dumps(account),))
+    with running(env):
+        info = invoke("A", "list_agents", {})
+        assert info["agents"][0]["agent"] == "claude"
+        assert "example.invalid" not in str(info) and str(project) not in str(info)
+        request = dict(agent="claude", key="review", text="設計", files="notes.md")
+        review = invoke("A", "create_task", request)
+        target = dict(id=review["id"])
+        (project / "notes.md").write_text("replacement")
+        assert invoke("A", "create_task", request) == review
+        invoke("A", "append_task", dict(target, key="append", text="質問"))
+        invoke("A", "append_task", dict(target, key="spoof", text="質問", approved="true"), error=True)
+        invoke("A", "finish_mock", target, error=True)
+        invoke("fork", "get_task", target, error=True)
+    with running(env):
+        detail = invoke("A", "get_task", target)
+        assert len(detail["history"]) == 2 and detail["task"]["waiting"]
+        assert "local-only fixture" not in str(detail) and str(project) not in str(detail)
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            state, = db.execute("SELECT state FROM tasks WHERE id=?", (target["id"],)).fetchone()
+            assert "local-only fixture" in state and "replacement" not in state
+            assert "sessionID" not in json.loads(state)
 
     endpoint.unlink()
     endpoint.write_text("keep")

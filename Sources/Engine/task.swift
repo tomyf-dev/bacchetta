@@ -2,6 +2,12 @@ import Bridge
 import Foundation
 
 package enum Phase: String, Codable, Sendable {
+    case approval = "未送信・確認待ち"
+    case checking = "送信条件の確認中"
+    case held = "保留"
+    case paused = "一時停止"
+    case question = "回答待ち"
+    case cancelled = "取消済み"
     case queued = "未送信"
     case running = "作業中"
     case completed = "完了"
@@ -18,6 +24,15 @@ package struct Job: Identifiable, Codable, Sendable {
     package var deadline: TimeInterval?
     package var result: String?
     package var unread = false
+    package var review: Review?
+
+    init(registration: Registration, text: String, materials: [Material]) throws {
+        self.init(text: text, seconds: 0, now: Date().timeIntervalSince1970)
+        agent = "Claude Code"
+        status = .approval
+        review = Review(registration)
+        try review?.add(text, materials)
+    }
 
     init(text: String, seconds: Int, now: TimeInterval) {
         id = UUID().uuidString
@@ -27,7 +42,7 @@ package struct Job: Identifiable, Codable, Sendable {
     }
 
     mutating func append(_ text: String) throws {
-        guard status != .completed else { throw Failure("完了したタスクには追記できません。") }
+        guard status != .cancelled, review != nil || status != .completed else { throw Failure("完了したタスクには追記できません。") }
         guard messages.count < 64, messages.reduce(text.utf8.count, { $0 + $1.utf8.count }) <= 65_536
         else { throw Failure("会話の上限に達しました。") }
         messages.append(text)
@@ -67,6 +82,7 @@ package struct Summary: Identifiable, Codable, Sendable {
     package let title: String
     package let manual: Bool
     package let notes: Int
+    package let waiting: Bool?
 
     init(_ job: Job) {
         id = job.id
@@ -76,7 +92,8 @@ package struct Summary: Identifiable, Codable, Sendable {
         unread = job.unread
         let scalars = (job.messages.first ?? "").unicodeScalars
         title = String(scalars.prefix(80)) + (scalars.count > 80 ? "…" : "")
-        manual = job.seconds == 0
+        manual = job.seconds == 0 && job.review == nil
         notes = job.messages.count - 1
+        waiting = job.review.map { $0.pending != nil }
     }
 }

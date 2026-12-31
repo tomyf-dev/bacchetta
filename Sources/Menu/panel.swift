@@ -14,7 +14,7 @@ struct Panel: View {
         model.entries.filter {
             switch model.filter {
             case .all: true
-            case .active: $0.task.status != .completed
+            case .active: ![.completed, .cancelled].contains($0.task.status) || $0.task.waiting == true
             case .unread: $0.task.unread
             }
         }
@@ -23,7 +23,10 @@ struct Panel: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                if model.selected != nil {
+                if model.settings {
+                    Button { model.settings = false; model.feedback = nil } label: { Label("一覧", systemImage: "chevron.left") }
+                    Text("Claude Code").bold()
+                } else if model.selected != nil {
                     Button { model.select(nil) } label: { Label("一覧", systemImage: "chevron.left") }
                 } else {
                     Label("Bacchetta", systemImage: "wand.and.stars").font(.headline)
@@ -32,16 +35,22 @@ struct Panel: View {
                 Text("進行中 \(model.active)　未読 \(model.unread)").monospacedDigit()
             }
             if let problem = model.problem { Text(problem).foregroundStyle(.red) }
-            if let entry = model.selected, let job = model.detail {
-                conversation(entry, job)
+            if model.settings {
+                AccountPanel(model: model)
+            } else if let entry = model.selected, let job = model.detail {
+                if let review = job.review {
+                    heading(entry, job.status, job.unread)
+                    ReviewPanel(model: model, job: job, review: review).id(job.id)
+                } else { conversation(entry, job) }
             } else {
+                AccountSummary(model: model)
                 Picker("絞り込み", selection: $model.filter) {
                     ForEach(Filter.allCases, id: \.self) { Text($0.rawValue) }
                 }.labelsHidden().pickerStyle(.segmented)
                 if rows.isEmpty {
                     ContentUnavailableView(model.filter == .all ? "依頼はまだありません" : "該当する依頼はありません",
                                            systemImage: "tray",
-                                           description: Text("Codex から模擬担当に依頼すると、ここに表示されます。"))
+                                           description: Text("Codex から Bacchetta にレビューを依頼してください。"))
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -50,7 +59,9 @@ struct Panel: View {
                                     VStack(alignment: .leading, spacing: 5) {
                                         heading(entry, entry.task.status, entry.task.unread)
                                         Text(verbatim: entry.task.title).lineLimit(2).multilineTextAlignment(.leading)
-                                        if entry.task.notes > 0 {
+                                        if entry.task.waiting == true {
+                                            Label("送信待ちの内容を確認", systemImage: "paperplane").font(.caption).foregroundStyle(.orange)
+                                        } else if entry.task.notes > 0 {
                                             Text("追記 \(entry.task.notes) 件").font(.caption).foregroundStyle(.secondary)
                                         }
                                     }.padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
@@ -62,20 +73,20 @@ struct Panel: View {
             }
             Divider()
             HStack {
-                Text("模擬担当のみ・外部送信なし").foregroundStyle(.secondary)
+                Text("Claude Code は確認後に送信 · 模擬担当はローカルのみ").foregroundStyle(.secondary)
                 Spacer()
                 Button("終了") { NSApplication.shared.terminate(nil) }
             }.font(.caption)
         }
         .padding(16)
-        .frame(width: 388, height: 480)
+        .frame(width: 460, height: 610)
         .onAppear { model.refresh() }
     }
 
     private func heading(_ entry: Entry, _ status: Phase, _ unread: Bool) -> some View {
         HStack {
             if unread { Image(systemName: "circle.fill").foregroundStyle(.blue).accessibilityLabel("未読") }
-            Text("チャット \(entry.chat)").bold()
+            Text("\(entry.task.agent == "mock" ? "模擬" : "Claude Code") · チャット \(entry.chat)").bold()
             Text(Date(timeIntervalSince1970: entry.task.created), format: .dateTime.month().day().hour().minute().second())
             Spacer()
             Text(entry.task.manual && status == .running ? "作業中・手動" : status.rawValue)

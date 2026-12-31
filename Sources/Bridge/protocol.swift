@@ -1,6 +1,7 @@
 import Foundation
 
 package enum Tool: String, Codable, CaseIterable, Sendable {
+    case agents = "list_agents"
     case create = "create_task"
     case list = "list_tasks"
     case detail = "get_task"

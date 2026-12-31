@@ -24,6 +24,7 @@ final class Database {
                 state TEXT NOT NULL
             )
             """)
+        try execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         try execute("CREATE INDEX IF NOT EXISTS by_thread ON tasks(thread)")
         try execute("CREATE INDEX IF NOT EXISTS by_wake ON tasks(wake) WHERE wake IS NOT NULL")
         try execute("""
