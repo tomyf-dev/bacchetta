@@ -65,6 +65,8 @@ struct ClaudeFixture: ReviewClient {
             event("rate_limit_event",rate_limit_info=dict(rateLimitType="five_hour",resetsAt=12345,status="allowed"))
             answer="質問：対象は？" if "ask" in text else "助言\n反映："+text.splitlines()[0].split()[-1]
             if "echo" in text: answer="静的確認 Review@Example.invalid "+os.getcwd()+" /test/claude test-org @MainActor"
+            if text.startswith("実装依頼") and os.path.exists("proposal"):
+                with open("proposal",encoding="utf-8") as f: answer=f.read()
             billing="claude-sonnet-5-5" if "different usage" in text else model
             event("result",subtype="success",is_error=False,result=answer,modelUsage={billing:{}})
         """#

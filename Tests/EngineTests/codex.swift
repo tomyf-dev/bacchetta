@@ -38,7 +38,7 @@ private func codexRate(_ used: Any = 23, allowed: Any = true, credits: Any = NSN
     #expect(try Usage(codex: rate, plan: "pro").limits.first?.remaining == 100)
 }
 
-private func codexLogin() throws -> Login {
+func codexLogin() throws -> Login {
     let account = ["type": "chatgpt", "email": "reviewer@example.invalid", "planType": "pro"]
     return try CodexServer.identity(["requiresOpenaiAuth": true, "userId": "owner", "account": account],
                                     rates: codexRate(), binary: "/test/codex")
@@ -82,7 +82,7 @@ private func codexLogin() throws -> Login {
 
 // One local JSONL peer per process. Persist the synthetic history separately
 // from the app's SQLite state, as a restarted App Server would.
-private struct CodexFixture: ReviewClient {
+struct CodexFixture: ReviewClient {
     let home: String
     func usage(_ registration: Registration) throws -> Usage {
         try Usage(codex: codexRate(FileManager.default.fileExists(atPath: home + "/empty") ? 100 : 0), plan: "pro")
@@ -137,7 +137,7 @@ private struct CodexFixture: ReviewClient {
             elif m in ("thread/start","thread/resume"):
                 assert p["approvalPolicy"]=="never" and p["sandbox"]=="read-only" and p["cwd"]==os.getcwd()
                 assert p["modelProvider"]=="openai" and p["model"]=="gpt-6.3-astra"
-                assert p["config"]["model_reasoning_effort"]=="medium" and "静的" in p["baseInstructions"]
+                assert p["config"]["model_reasoning_effort"]=="medium" and ("実装する" if flag("proposal") else "静的") in p["baseInstructions"]
                 if m=="thread/start":
                     assert not p["ephemeral"] and not p["allowProviderModelFallback"] and p["environments"]==[]
                     assert not Path("history").exists()
@@ -196,6 +196,9 @@ private struct CodexFixture: ReviewClient {
                     continue
                 num=p["input"][0]["text"].split("\n")[0].split("#")[-1]
                 text="確認 reviewer@example.invalid 反映：#"+num
+                if flag("proposal"):
+                    assert p["input"][0]["text"].startswith("実装依頼")
+                    text=(profile.parent.parent / "proposal").read_text()
                 answer=dict(type="agentMessage",text=text,phase="final_answer",id="final")
                 note("item/agentMessage/delta",turnId=tid,itemId="final",delta=text)
                 item(dict(answer,id="intro",phase="commentary",text="checking"))

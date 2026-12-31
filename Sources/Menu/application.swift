@@ -64,6 +64,12 @@ final class MenuModel {
     var removing = false
     var cancelling = false
     var confirmedSearch: UUID?
+    struct Decision {
+        let snapshot: Job
+        let apply: Bool
+    }
+    var decision: Decision?
+    var showHistory = false
     var expanded = false
     var comparisons: [String: String] = [:]
     var binary = ""
@@ -104,7 +110,7 @@ final class MenuModel {
     func start(_ listener: Listener) {
         listener.start { [store] call in
             let reply = store.respond(call)
-            if !reply.isError, [.create, .pair, .search, .append, .finish, .read].contains(call.tool) {
+            if !reply.isError, [.create, .pair, .search, .implement, .apply, .append, .finish, .read].contains(call.tool) {
                 Task { @MainActor in
                     self.refresh()
                     if call.tool == .create || call.tool == .finish { self.schedule() }
@@ -147,7 +153,14 @@ final class MenuModel {
                 reports[kind] = registrations[kind].flatMap { runner.report($0.id) }
             }
             if let id = selected?.id { selected = entries.first { $0.id == id } }
+            let previous = detail?.review
             detail = try selected.map { try store.job($0.id) }
+            if let review = detail?.review, review.order != nil {
+                if previous?.latestWork?.revision != review.latestWork?.revision { showHistory = false }
+                if review.pending != nil || detail?.status == .question { showHistory = true }
+                if decision?.snapshot.review?.latestWork != review.latestWork ||
+                    decision?.snapshot.status != detail?.status { decision = nil }
+            }
             problem = nil
         } catch { storageError() }
     }
@@ -158,7 +171,9 @@ final class MenuModel {
         comparisons = [:]
         cancelling = false
         confirmedSearch = nil
-        expanded = entry?.task.waiting == true && entry?.task.agent != Reviewer.grok.title
+        decision = nil
+        showHistory = false
+        expanded = entry?.task.waiting == true && entry?.task.implementation == nil && entry?.task.agent != Reviewer.grok.title
         detail = nil
         refresh()
     }
@@ -308,6 +323,16 @@ final class MenuModel {
             feedback = nil
             refresh()
         } catch { feedback = (error as? Failure ?? .storage).message }
+    }
+
+    func confirm(_ shown: Job, apply: Bool) {
+        guard selected?.id == shown.id, detail?.id == shown.id, detail?.review?.latestWork == shown.review?.latestWork else { return }
+        do {
+            if apply { try store.apply(shown) }
+            else { try runner.runTest(shown) }
+            feedback = nil
+        } catch { feedback = (error as? Failure ?? .storage).message }
+        refresh()
     }
 
     func stop(_ job: Job, cancel: Bool) {

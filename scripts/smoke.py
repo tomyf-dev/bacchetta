@@ -42,6 +42,9 @@ def call(env, thread, name, args, error=False):
     assert name in definitions
     assert "codex" in definitions["create_task"]["properties"]["agent"]["enum"]
     assert "agy,codex" in definitions["request_reviews"]["properties"]["agents"]["enum"]
+    assert set(definitions["request_implementation"]["required"]) == {"agent", "text", "key", "targets", "criteria"}
+    assert set(definitions["request_apply"]["properties"]) == {"id", "key", "revision"}
+    assert "implementation" in definitions["get_context"]["properties"]["topic"]["enum"]
     assert reply["id"] == "test" and reply["result"]["isError"] == error
     text = reply["result"]["content"][0]["text"]
     return text if error else json.loads(text)
@@ -111,6 +114,7 @@ def exercise_hooks(env, database):
     skill = dict(name="検証", purpose="用途", requires="必要な能力", steps="手順の本文", result="返す結果")
     entries = [dict(memory=dict(scope=scope, text=scope + "-preference"))
                for scope in ("common", "search", "review")] + [dict(skill={"_0": skill})]
+    entries.append(dict(memory=dict(scope="implementation", text="implementation-preference")))
     with contextlib.closing(sqlite3.connect(database)) as db, db:
         for entry in entries:
             db.execute("INSERT INTO library(version, content) VALUES(1, ?)", (json.dumps(entry),))
@@ -145,6 +149,9 @@ def exercise_hooks(env, database):
         assert detail["skills"] == [dict(name="検証", ref="s4.1", number=1)]
         assert "preference" not in str(detail) and skill["steps"] not in str(detail)
         assert call(env, "topic", "get_context", dict(topic="both")) == {}
+        assert hook("topic", "この修正は実装をお願い") == {
+            "added": [dict(memory="implementation-preference", scope="implementation", ref="m5.1")]}
+        assert not call(env, "topic", "get_context", dict(topic="implementation"))
     with contextlib.closing(sqlite3.connect(database)) as db, db:
         assert b"discard-prompt-fixture" not in database.read_bytes()
         assert all("preference" not in s and "検証" not in s
@@ -281,6 +288,41 @@ def exercise(root):
             state, = db.execute("SELECT state FROM tasks WHERE id=?", (target["id"],)).fetchone()
             assert "local-only fixture" in state and "replacement" not in state
             assert "sessionID" not in json.loads(state)
+
+    # Only the local menu can authorize an implementation, tests or original file changes.
+    (project / "book.py").write_text("title = 'local'\n")
+    (project / "check.py").write_text("assert True\n")
+    work = dict(key="implement", text="タイトルの変更", agent="claude",
+                targets="book.py\nadd.txt", files="notes.md", test="check.py", criteria="互換性")
+    with running(env):
+        invoke(None, "request_implementation", work, error=True)
+        invoke("A", "create_task", work, error=True)
+        for bad in (dict(agent="grok"), dict(targets="../book.py"), dict(approved="true"),
+                    dict(criteria=""), dict(test="book.py"), dict(command="test")):
+            invoke("work", "request_implementation", dict(work, **bad), error=True)
+        pending = invoke("work", "request_implementation", work)
+        work_id = dict(id=pending["id"])
+        info = invoke("work", "get_task", work_id)
+        assert info["implementation"]["additions"] == ["add.txt"]
+        assert not info["implementation"]["eligible"] and "result" not in info["implementation"]
+        assert "replacement" not in str(info) and "title =" not in str(info)
+        invoke("fork", "get_task", work_id, error=True)
+        apply = dict(work_id, key="apply", revision=str(uuid.uuid4()))
+        invoke("work", "request_apply", apply, error=True)
+        invoke("other", "request_apply", apply, error=True)
+        invoke("work", "append_task", dict(work_id, key="expand", text="追加", files="notes.md"), error=True)
+        invoke("work", "finish_mock", work_id, error=True)
+        assert (project / "book.py").read_text() == "title = 'local'\n"
+        assert not (project / "add.txt").exists() and not (home / "work").exists()
+    (project / "book.py").write_text("after request")
+    with running(env):
+        assert invoke("work", "request_implementation", work) == pending
+        assert len(invoke("work", "list_tasks", {})["items"]) == 1
+        assert invoke("work", "get_task", work_id) == info
+        assert (project / "book.py").read_text() == "after request"
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            state, = db.execute("SELECT state FROM tasks WHERE id=?", (pending["id"],)).fetchone()
+            assert "title = 'local'" in state and "after request" not in state and "sessionID" not in json.loads(state)
 
     pair = dict(key="same-key", text="確認範囲を分けて指摘", files="notes.md")
     with running(env):
@@ -424,7 +466,7 @@ def exercise(root):
         server.settimeout(5)
         with ThreadPoolExecutor() as pool:
             for name, args in [("create_task", create), ("append_task", note), ("request_reviews", pair),
-                               ("search_x", search)]:
+                               ("search_x", search), ("request_implementation", work), ("request_apply", apply)]:
                 future = pool.submit(invoke, "A", name, args, True)
                 conn, _ = server.accept()
                 with conn:
@@ -439,4 +481,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
         exercise(Path(folder))
     assert not Path(folder).exists()
-    print("OK: stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries, hooks, skills")
+    print("OK: stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries, hooks, skills, implementation approvals")

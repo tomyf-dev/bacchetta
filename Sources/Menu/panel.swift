@@ -65,7 +65,7 @@ struct Panel: View {
                 if rows.isEmpty {
                     ContentUnavailableView(model.filter == .all ? "依頼はまだありません" : "該当する依頼はありません",
                                            systemImage: "tray",
-                                           description: Text("Codex から Bacchetta にレビューや X 検索を依頼してください。"))
+                                           description: Text("Codex から Bacchetta にレビューや実装、X 検索を依頼してください。"))
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -74,12 +74,16 @@ struct Panel: View {
                                     VStack(alignment: .leading, spacing: 5) {
                                         heading(entry, entry.task.status, entry.task.unread)
                                         Text(verbatim: entry.task.title).lineLimit(2).multilineTextAlignment(.leading)
+                                        if let state = entry.task.implementation {
+                                            Label("実装 · " + state, systemImage: "doc.badge.gearshape")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
                                         if entry.task.status == .held {
                                             Label("保留の理由を確認", systemImage: "pause.circle").font(.caption)
                                                 .foregroundStyle(.secondary)
-                                        } else if entry.task.waiting == true {
+                                        } else if entry.task.waiting == true && entry.task.implementation == nil {
                                             Label("送信待ちの内容を確認", systemImage: "paperplane").font(.caption).foregroundStyle(.orange)
-                                        } else if entry.task.notes > 0 {
+                                        } else if entry.task.notes > 0 && entry.task.implementation == nil {
                                             Text("追記 \(entry.task.notes) 件").font(.caption).foregroundStyle(.secondary)
                                         }
                                     }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary, in: RoundedRectangle(cornerRadius: 9))

@@ -177,7 +177,7 @@ struct AccountPanel: View {
                         }
                     }.textSelection(.enabled)
                     Divider()
-                    Text(model.reviewer == .grok ? "新しい X 検索の設定" : "新しいレビューの設定").font(.headline)
+                    Text(model.reviewer == .grok ? "新しい X 検索の設定" : "新しい依頼の設定").font(.headline)
                     if !model.availableModels.isEmpty {
                         Picker("モデル", selection: $model.model) {
                             if !model.availableModels.contains(model.model) {
@@ -209,7 +209,7 @@ struct AccountPanel: View {
                              : "共通枠・対象の個別枠の上限や設定の不一致は保留し、別のモデルや追加利用に切り替えません。")
                             .font(.caption).foregroundStyle(.secondary)
                         TextField("資料フォルダの絶対パス（任意）", text: $model.root)
-                        Text("空欄なら設計案のみ。指定すると、すべての連携チャットがこの中の指定ファイルを依頼時に保存できます。差分には Git のルートを指定します。2人に同じ資料を渡す場合は両方に同じフォルダを指定します。外部送信には毎回確認が必要です。")
+                        Text("空欄なら設計案のみ。指定すると、すべての連携チャットがこの中の指定ファイルを依頼時に保存できます。差分には Git のルートを指定します。2人に同じ資料を渡す場合は両方に同じフォルダを指定します。実装の反映先にもなります。送信と反映は別々に確認します。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     HStack {

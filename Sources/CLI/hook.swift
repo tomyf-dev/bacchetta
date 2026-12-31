@@ -15,7 +15,9 @@ enum PromptHook {
             || ["twitter", "ポストを", "ツイート"].contains { text.contains($0) }
             || (text.contains("grok") && ["検索", "調べ", "探し"].contains { text.contains($0) })
         if review && search { return "both" }
-        return review ? "review" : search ? "search" : "common"
+        if review || search { return review ? "review" : "search" }
+        let implementation = ["実装", "修正して", "直して", "変更して", "implement", "修正を頼"].contains { text.contains($0) }
+        return implementation ? "implementation" : "common"
     }
 
     private static func response() throws -> Object {

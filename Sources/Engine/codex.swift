@@ -207,7 +207,7 @@ final class CodexServer: Sendable {
         self.child = child
         self.binary = binary
         self.paths = paths
-        let result = try request("initialize", ["clientInfo": ["name": "bacchetta", "title": "Bacchetta", "version": "0.6.0"],
+        let result = try request("initialize", ["clientInfo": ["name": "bacchetta", "title": "Bacchetta", "version": "0.7.0"],
                                                 "capabilities": ["experimentalApi": true]])
         guard result["codexHome"] as? String == paths.state else { throw Failure.permissions }
         try child.send(["method": "initialized", "params": Object()])

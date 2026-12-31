@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 package struct Material: Codable, Equatable, Sendable {
-    package enum Kind: String, Codable, Sendable { case file = "資料", diff = "未コミット差分" }
+    package enum Kind: String, Codable, Sendable { case file = "資料", diff = "未コミット差分", target = "変更可", addition = "新規作成可", test = "テスト・変更不可" }
     package let kind: Kind
     package let path: String
     package let content: String
@@ -16,6 +16,15 @@ package struct Material: Codable, Equatable, Sendable {
                 || (0x2066...0x2069).contains($0.value)
         }), text.range(of: secret, options: .regularExpression) == nil else {
             throw Failure("機密情報らしき文字列または制御文字を含むため拒否しました。")
+        }
+    }
+
+    // Refuse sensitive code verbatim. Redacting a patch would silently change its meaning.
+    static func validateShareable(_ text: String) throws {
+        try validateText(text)
+        guard text.range(of: #"(?i)(?:/(?:users|home)/[^\s/]+|[\w.+-]+@[\w.-]+\.\w+|(?:xai-|ya29\.|AIza)[\w-]{15,}|eyJ[\w-]{10,}\.[\w-]+\.[\w-]+)"#,
+                         options: .regularExpression) == nil else {
+            throw Failure("メールアドレス、個人のパス、認証情報は保存できません。")
         }
     }
 
@@ -47,7 +56,12 @@ package struct Material: Codable, Equatable, Sendable {
     }
 
     package func comparison(root: String, home: String) -> String {
-        guard let now = try? Self.read(kind, path, root: root, home: home, comparing: true) else {
+        if kind == .addition {
+            if let (source, _) = try? Original.capture(root, path), source.file == nil { return "新規作成予定" }
+            return "競合の可能性あり"
+        }
+        let sourceKind: Kind = kind == .diff ? .diff : .file
+        guard let now = try? Self.read(sourceKind, path, root: root, home: home, comparing: true) else {
             return "現在は比較できません"
         }
         return now.content.utf8.elementsEqual(content.utf8) ? "現在と一致" : "現在と異なります"
@@ -90,8 +104,7 @@ package struct Material: Codable, Equatable, Sendable {
         return directory
     }
 
-    private static func read(_ kind: Kind, _ path: String, root: String, home: String, comparing: Bool = false) throws -> Material {
-        try validateRoot(root)
+    static func validatePath(_ path: String) throws {
         let components = path.components(separatedBy: "/")
         let suffix = (path as NSString).pathExtension.lowercased()
         let allowed = "md txt swift py rs go c cpp h hpp ts tsx js jsx css html java kt rb sql sh json yaml yml toml xml csv"
@@ -99,7 +112,11 @@ package struct Material: Codable, Equatable, Sendable {
               !components.contains(where: { $0.isEmpty || $0.hasPrefix(".") || $0.hasPrefix("-") }),
               path.range(of: #"(?i)[\\:*?\[\]@\p{C}]|credential|secret|password|token|id_rsa|private.?key|auth\.json"#,
                          options: .regularExpression) == nil else { throw invalid }
+    }
 
+    private static func read(_ kind: Kind, _ path: String, root: String, home: String, comparing: Bool = false) throws -> Material {
+        try validateRoot(root)
+        try validatePath(path)
         let fd = open(root + "/" + path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
         let data: Data?
         if fd < 0 {

@@ -2,12 +2,13 @@ import Bridge
 import Foundation
 
 package enum Scope: String, Codable, CaseIterable, Sendable {
-    case common, review, search
+    case common, review, search, implementation
 
     package var label: String {
         switch self {
         case .common: "共通"
         case .review: "レビュー"
+        case .implementation: "実装"
         case .search: "X 検索"
         }
     }
@@ -32,11 +33,7 @@ package enum Content: Codable, Equatable, Sendable {
                 throw Failure("空の項目があります。すべて記入してください。")
             }
             guard text.utf8.count <= limit else { throw Failure("入力が長すぎます。各欄の上限を確認してください。") }
-            try Material.validateText(text)
-            guard text.range(of: #"(?i)(?:/(?:users|home)/[^\s/]+|[\w.+-]+@[\w.-]+\.\w+|(?:xai-|ya29\.|AIza)[\w-]{15,}|eyJ[\w-]{10,}\.[\w-]+\.[\w-]+)"#,
-                             options: .regularExpression) == nil else {
-                throw Failure("メールアドレス、個人のパス、認証情報は保存できません。")
-            }
+            try Material.validateShareable(text)
         }
         switch self {
         case .memory(_, let text):
@@ -162,7 +159,7 @@ struct Library {
         let reset = restore == "reset"
         let topic = args["topic"] ?? (reset ? prior.topic : "common")
         guard Set(args.keys).isSubset(of: ["topic", "restore"]),
-              ["common", "review", "search", "both"].contains(topic),
+              (Scope(rawValue: topic) != nil || topic == "both"),
               [nil, "memory", "skills", "all", "reset"].contains(restore) else { throw Failure.invalid }
         let catalog = try items()
         var next = reset ? Shared() : prior
@@ -181,7 +178,7 @@ struct Library {
             let category: String
             switch item.content {
             case .memory(let scope, _):
-                guard scope == .common || topic == "both" || scope.rawValue == topic else { continue }
+                guard scope == .common || scope.rawValue == topic || (topic == "both" && [.review, .search].contains(scope)) else { continue }
                 category = "memory"
             case .skill:
                 category = "skills"

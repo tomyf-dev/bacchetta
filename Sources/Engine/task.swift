@@ -34,11 +34,11 @@ package struct Job: Identifiable, Codable, Sendable {
         skills = (skills ?? []) + [skill]
     }
 
-    init(registration: Registration, text: String, materials: [Material]) throws {
+    init(registration: Registration, text: String, materials: [Material], order: WorkOrder? = nil) throws {
         self.init(text: text, seconds: 0, now: Date().timeIntervalSince1970)
         agent = registration.reviewer.title
         status = .approval
-        review = Review(registration)
+        review = Review(registration, order: order)
         try review?.add(text, materials)
     }
 
@@ -93,10 +93,12 @@ package struct Summary: Identifiable, Codable, Sendable {
     package let waiting: Bool?
     package let peerID: String?
     package let searchStatus: XResult.Status?
+    package let implementation: String?
 
     init(_ job: Job) {
         id = job.id
         peerID = job.review?.peerID
+        implementation = job.review?.order == nil ? nil : (job.review?.latestWork?.label ?? "実装依頼")
         searchStatus = job.status == .completed ? job.review?.turns.last(where: { $0.search != nil })?.search?.status : nil
         agent = job.agent
         created = job.created
@@ -106,6 +108,6 @@ package struct Summary: Identifiable, Codable, Sendable {
         title = String(scalars.prefix(80)) + (scalars.count > 80 ? "…" : "")
         manual = job.seconds == 0 && job.review == nil
         notes = job.messages.count - 1
-        waiting = job.review.map { $0.pending != nil }
+        waiting = job.review.map { $0.pending != nil || $0.latestWork?.requested == true }
     }
 }

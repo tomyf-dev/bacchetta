@@ -5,6 +5,8 @@ package enum Tool: String, Codable, CaseIterable, Sendable {
     case context = "get_context"
     case skill = "read_skill"
     case create = "create_task"
+    case implement = "request_implementation"
+    case apply = "request_apply"
     case pair = "request_reviews"
     case search = "search_x"
     case list = "list_tasks"

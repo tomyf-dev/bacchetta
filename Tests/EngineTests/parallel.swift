@@ -141,6 +141,9 @@ struct GoogleFixture: ReviewClient {
                         history[0][1]="先の回答\n反映：#1"
                         chunk("agent_message_chunk",history[0][1])
                 answer="保存処理の確認。実行は未実施。\n反映：#"+str(number)
+                if os.path.exists("../proposal"):
+                    assert "実装依頼" in text and "実装する" in text
+                    with open("../proposal",encoding="utf-8") as f: answer=f.read()
                 if exists("question"):answer="質問：対象は？"
                 if exists("echo"):answer="a@example.invalid "+os.getcwd()+" /test/agy"
                 history[-1][1]=answer;save()

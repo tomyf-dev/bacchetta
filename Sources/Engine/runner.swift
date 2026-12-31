@@ -19,6 +19,7 @@ package final class Runner: @unchecked Sendable {
         }
     }
     private let lock = NSLock()
+    private var checks = [UUID: Child]()
     private var channels = [UUID: Channel]()
     private var reports = [UUID: Usage]()
     private let changed: @Sendable () -> Void
@@ -72,6 +73,13 @@ package final class Runner: @unchecked Sendable {
                   shown.pending?.id == review.pending?.id, review.inFlight.count < 2,
                   review.sessionConfirmed || job.sessionID == nil else { throw Channel.mismatch }
             guard review.registration.sameAccount(account) else { throw Channel.mismatch }
+            if review.order != nil {
+                guard first, review.inFlight.isEmpty, account?.root == review.registration.root,
+                      shown.latestWork == review.latestWork, shown.turns.last?.id == review.turns.last?.id,
+                      review.latestWork?.applied != true, review.latestWork?.warning == nil
+                else { throw Failure("実装は同じ登録先・範囲で、前の回答が確定した後に送信してください。") }
+                review.clearRequest()
+            }
             if review.isSearch {
                 guard topUpOff, message == nil, first, review.inFlight.isEmpty, review.pending != nil else {
                     throw Failure("前の検索の終了後に検索条件と自動チャージの設定を確認してください。")
@@ -97,14 +105,19 @@ package final class Runner: @unchecked Sendable {
 
     package func stop(_ snapshot: Job, cancel: Bool) throws {
         let token = try store.update(snapshot.id) { job, review, _ -> UUID? in
-            guard job.status != .cancelled, review.attempt == snapshot.review?.attempt else { throw Failure.invalid }
+            guard job.status != .cancelled, review.attempt == snapshot.review?.attempt,
+                  review.latestWork?.applied != true, review.latestWork?.warning == nil,
+                  review.order == nil || review.turns.last?.id == snapshot.review?.turns.last?.id
+            else { throw Failure.invalid }
             let token = review.attempt
+            let wasTesting = review.latestWork?.testState == .running
             review.interrupt(cancel ? "取消済み。未送信の内容を破棄しました。" : "停止しました。成否不明の指示は再送しません。",
                              cancel: cancel)
-            job.status = cancel ? .cancelled : .paused
+            job.status = cancel ? .cancelled : (wasTesting ? .completed : .paused)
             if cancel { job.messages = review.turns.map(\.text) }
             return token
         }
+        if let token { lock.withLock { checks.removeValue(forKey: token) }?.stop() }
         if let token, let channel = lock.withLock({ channels.removeValue(forKey: token) }) {
             if let codex = channel.codex {
                 DispatchQueue.global(qos: .userInitiated).async { codex.interrupt() }
@@ -149,6 +162,7 @@ package final class Runner: @unchecked Sendable {
                       let index = r.turns.firstIndex(where: { $0.id == turn.id }),
                       r.turns[index].prompt.utf8.elementsEqual(turn.prompt.utf8),
                       r.registration == account, account.sameAccount(current),
+                      r.order == nil || account.root == current?.root,
                       job.sessionID == snapshot.sessionID, channel.registration == account,
                       first || job.status == .running else { throw Channel.mismatch }
                 job.sessionID = actual
@@ -170,6 +184,7 @@ package final class Runner: @unchecked Sendable {
             } else {
                 try listen(id, token, channel)
             }
+            if review.order != nil { try buildCopy(id, token: token) }
             if account.reviewer != .grok { channel.child.finish() }
         } catch {
             // stop() already persisted the terminal state. Its cancelled
@@ -264,7 +279,14 @@ package final class Runner: @unchecked Sendable {
 
     private func record(_ raw: String, at index: Int, job: inout Job, review: inout Review) throws {
         let answer = review.registration.redacted(raw, home: store.home, task: job.id)
-        try Material.validateText(answer)
+        if review.order != nil {
+            guard answer.utf8.elementsEqual(raw.utf8) else { throw ChangeSet.invalid }
+            try Material.validateShareable(answer)
+            // Decode escapes and check every replacement before persisting any agent-provided code.
+            if !answer.hasPrefix("質問：") {
+                _ = try ChangeSet(answer, review: review, home: store.home, id: job.id)
+            }
+        } else { try Material.validateText(answer) }
         guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, answer.utf8.count <= 65_536,
               review.turns.reduce(0, { $0 + ($1.answer?.utf8.count ?? 0) }) + answer.utf8.count <= 262_144
         else { throw Channel.mismatch }
@@ -273,18 +295,83 @@ package final class Runner: @unchecked Sendable {
         review.turns[index].delivery = answer.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(marker)
             ? .reflected : .answered
         job.unread = true
-        job.result = answer
+        if review.order == nil || answer.hasPrefix("質問：") { job.result = answer }
     }
 
     private func complete(_ job: inout Job, _ review: inout Review) -> Bool {
         guard review.inFlight.isEmpty else { return false }
+        if review.order != nil, let last = review.turns.last(where: { $0.answer != nil }),
+           last.work == nil, last.answer?.hasPrefix("質問：") != true {
+            job.status = .verifying
+            return true
+        }
         review.attempt = nil
         review.checking = nil
-        job.status = job.result?.hasPrefix("質問：") == true ? .question : .completed
+        job.status = review.turns.last(where: { $0.answer != nil })?.answer?.hasPrefix("質問：") == true ? .question : .completed
         if review.pending != nil {
             review.reason = (review.reason ?? "") + "未送信の追記があります。内容を確認して再開してください。"
         }
         return true
+    }
+
+    private func buildCopy(_ id: String, token: UUID) throws {
+        let snapshot = try store.job(id)
+        guard snapshot.review?.attempt == token, snapshot.status == .verifying else { return }
+        changed()
+        let copy = try WorkCopy(snapshot, home: store.home)
+        let result = try copy.build()
+        do {
+            try store.update(id) { job, review, _ in
+                guard job.status == .verifying, review.attempt == token,
+                      let i = review.turns.lastIndex(where: { $0.answer != nil }),
+                      review.turns[i].id == result.revision else { throw Channel.mismatch }
+                review.turns[i].work = result
+                job.result = result.summary
+                job.unread = true
+                guard complete(&job, &review) else { throw Channel.mismatch }
+            }
+        } catch {
+            try? FileManager.default.removeItem(atPath: copy.folder)
+            throw error
+        }
+    }
+
+    package func runTest(_ shown: Job) throws {
+        let id = shown.id
+        let token = UUID()
+        let copy = try store.update(id) { job, review, account -> WorkCopy in
+            let copy = try review.verifiedCopy(shown, job: job, account: account, home: store.home)
+            guard copy.order.test != nil, let i = review.turns.indices.last else { throw Failure.invalid }
+            review.clearRequest()
+            review.turns[i].work?.testState = .running
+            review.turns[i].work?.testDetail = "隔離した作業コピーで実行中"
+            review.attempt = token
+            job.status = .verifying
+            return copy
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let (state, detail) = copy.check { launch in
+                // Serialize launch and registration with stop(), including cancellation during setup.
+                try store.withJob(id) { job in
+                    guard job.review?.attempt == token, job.review?.latestWork?.testState == .running
+                    else { throw Channel.mismatch }
+                    let child = try launch()
+                    lock.withLock { checks[token] = child }
+                    return child
+                }
+            }
+            lock.withLock { checks.removeValue(forKey: token) }?.stop()
+            try? store.update(id) { job, r, _ in
+                guard r.attempt == token, let i = r.turns.indices.last, r.turns[i].id == copy.revision
+                else { throw Channel.mismatch }
+                r.turns[i].work?.testState = state
+                r.turns[i].work?.testDetail = detail
+                r.attempt = nil
+                job.status = .completed
+                job.unread = true
+            }
+            changed()
+        }
     }
 
     private func listenCodex(_ id: String, _ token: UUID, _ session: CodexSession) throws {

@@ -100,6 +100,11 @@ final class Child: @unchecked Sendable {
         }
     }
 
+    func checkExit() throws -> Int32 {
+        _ = try collect(limit: 65_536, seconds: 30, allow: Array(0...255))
+        return process.terminationStatus
+    }
+
     func collect(limit: Int = 131_072, seconds: Int = 10, allow: [Int32] = [0]) throws -> Data {
         try input.fileHandleForWriting.close()
         let deadline = ContinuousClock.now + .seconds(seconds)

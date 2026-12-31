@@ -118,7 +118,7 @@ package struct AntigravityCLI: ReviewClient {
         return try body(path)
     }
 
-    private static func prepare(_ directory: String) throws {
+    private static func prepare(_ directory: String, implementing: Bool = false) throws {
         let path = directory + "/.agents/agents"
         for folder in [directory, directory + "/.agents", path] {
             if mkdir(folder, 0o700) != 0 && errno != EEXIST { throw Failure.permissions }
@@ -129,6 +129,10 @@ package struct AntigravityCLI: ReviewClient {
             guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700
             else { throw Failure.permissions }
         }
+        let agent = implementing ? Self.agent
+            .replacingOccurrences(of: "Static review of supplied material", with: "Propose textual edits to supplied material")
+            .replacingOccurrences(of: "Review only the text given by the user.", with: "Return only requested changes as text.")
+            : Self.agent
         let file = path + "/bacchetta-review.md"
         let fd = open(file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
         if fd >= 0 {
@@ -184,7 +188,7 @@ package struct AntigravityCLI: ReviewClient {
         guard account.reviewer == .agy, review.sessionConfirmed == resume,
               UUID(uuidString: id) != nil, UUID(uuidString: session) != nil else { throw Channel.mismatch }
         let folder = home + "/review-" + id
-        try Self.prepare(folder)
+        try Self.prepare(folder, implementing: review.order != nil)
         let binary = account.login.binary
         guard try Self.verify(binary, at: folder) == binary, try Self.creditsDisabled(),
               try Self.identity(binary, at: folder) == account.login.email else { throw Self.changed }

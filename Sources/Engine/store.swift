@@ -44,8 +44,9 @@ package final class Store: @unchecked Sendable {
                 (try $0.text(0), try $0.decode(Job.self, 1))
             }
             for (owner, var job) in interrupted {
+                let wasTesting = job.review?.latestWork?.testState == .running
                 job.review?.interrupt("前回の処理が中断されました。成否不明の指示は再送しません。")
-                job.status = .held
+                job.status = wasTesting ? .completed : .held
                 job.unread = true
                 try save(job, owner: owner)
             }
@@ -69,8 +70,9 @@ package final class Store: @unchecked Sendable {
     package func respond(_ call: Call) -> Reply {
         do {
             guard Call.validID(call.thread) else { throw Failure.identity }
-            let hasFiles = call.arguments["files"] != nil || call.arguments["diff"] != nil
+            let hasFiles = call.tool == .implement || call.arguments["files"] != nil || call.arguments["diff"] != nil
             var materials = [Material]()
+            var order: WorkOrder?
             var sources = [Registration]()
             if hasFiles {
                 // Freeze one copy outside the lock, then recheck both registrations at commit.
@@ -83,7 +85,11 @@ package final class Store: @unchecked Sendable {
                     }
                     return nil
                 }) { return reply }
-                materials = try Material.capture(call.arguments, root: sources.first?.root, home: home)
+                if call.tool == .implement, let root = sources.first?.root {
+                    (order, materials) = try WorkOrder.capture(call.arguments, root: root, home: home)
+                } else {
+                    materials = try Material.capture(call.arguments, root: sources.first?.root, home: home)
+                }
             }
             return try lock.withLock {
                 switch call.tool {
@@ -112,7 +118,7 @@ package final class Store: @unchecked Sendable {
                             if let key = call.arguments["key"], let prior = try replay(call, key) { return prior }
                             guard sources == (try recipients(call)) else { throw Failure.invalid }
                         }
-                        return try mutate(call, materials)
+                        return try mutate(call, materials, order: order)
                     }
                 }
             }
@@ -138,6 +144,11 @@ package final class Store: @unchecked Sendable {
             case "agy,codex": reviewers = [.agy, .codex]
             default: throw Failure.invalid
             }
+        case .implement:
+            guard args.keys.allSatisfy({ ["agent", "key", "text", "criteria", "targets", "files", "test", "skill"].contains($0) }),
+                  let reviewer = Reviewer(rawValue: args["agent"] ?? ""), reviewer != .grok
+            else { throw Failure.invalid }
+            reviewers = [reviewer]
         case .create:
             guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff", "skill"].contains($0) }),
                   let reviewer = Reviewer(rawValue: args["agent"] ?? ""), reviewer != .grok else { throw Failure.invalid }
@@ -145,7 +156,7 @@ package final class Store: @unchecked Sendable {
         case .append:
             let extras = Set(args.keys).intersection(["files", "diff", "skill"])
             let job = try target(call, keys: extras.union(["id", "key", "text"]))
-            guard let pinned = job.review?.registration, pinned.reviewer != .grok,
+            guard job.review?.order == nil, let pinned = job.review?.registration, pinned.reviewer != .grok,
                   let current = try registered(pinned.reviewer), pinned.sameAccount(current), pinned.root == current.root
             else { throw Failure.invalid }
             return [current]
@@ -205,9 +216,9 @@ package final class Store: @unchecked Sendable {
         Data(SHA256.hash(data: Data(request.utf8))).base64EncodedString()
     }
 
-    private func mutate(_ call: Call, _ materials: [Material]) throws -> Reply {
+    private func mutate(_ call: Call, _ materials: [Material], order: WorkOrder?) throws -> Reply {
         let args = call.arguments
-        let isMessage = [.create, .pair, .search, .append].contains(call.tool)
+        let isMessage = [.create, .pair, .search, .implement, .append].contains(call.tool)
         let request = try Reply(call).text
         let key = args["key"]
         if isMessage {
@@ -240,6 +251,24 @@ package final class Store: @unchecked Sendable {
             else { throw Failure.invalid }
             job = try Job(registration: account, text: query, materials: [])
             receipt = "未送信。メニューで検索条件と通常枠の使用を確認してください。"
+        case .implement:
+            guard let order, let text = args["text"], let account = try recipients(call).first else { throw Failure.invalid }
+            job = try Job(registration: account, text: text, materials: materials, order: order)
+            receipt = "未送信。メニューで実装依頼と変更範囲を確認してください。元への反映は別途確認が必要です。"
+        case .apply:
+            guard let key, Call.validID(key) else { throw Failure.invalid }
+            if let previous = try replay(call, key) { return previous }
+            job = try target(call, keys: ["id", "revision", "key"])
+            guard job.status == .completed, var review = job.review, review.readyToApply,
+                  let i = review.turns.indices.last, let result = review.turns[i].work,
+                  result.revision.uuidString == args["revision"],
+                  let account = try registered(review.registration.reviewer),
+                  review.registration.sameAccount(account), review.registration.root == account.root
+            else { throw Failure("この版を反映できません。元のチャットで最新の差分と登録を確認してください。") }
+            review.turns[i].work?.requested = true
+            job.review = review
+            job.unread = true
+            receipt = "元のファイルには未反映です。メニューで対象と差分を確認して確定してください。"
         case .create where args["agent"] != "mock":
             guard let text = args["text"], let account = try recipients(call).first else { throw Failure.invalid }
             job = try Job(registration: account, text: text, materials: materials)
@@ -256,6 +285,10 @@ package final class Store: @unchecked Sendable {
             job = try target(call, keys: extras.union(["id", "key", "text"]))
             guard extras.subtracting(["skill"]).isEmpty || job.review != nil else { throw Failure.invalid }
             guard let text = args["text"] else { throw Failure.invalid }
+            if let review = job.review, review.order != nil {
+                guard extras.subtracting(["skill"]).isEmpty, review.latestWork?.testState != .running else { throw Failure.invalid }
+                job.review?.clearRequest()
+            }
             try job.append(text)
             if job.review != nil {
                 try job.review?.add(text, materials)
@@ -278,7 +311,7 @@ package final class Store: @unchecked Sendable {
         }
 
         if isMessage { job.record(try library.selected(call, number: job.messages.count)) }
-        try save(job, owner: call.thread, insert: call.tool == .create || call.tool == .search)
+        try save(job, owner: call.thread, insert: [.create, .search, .implement].contains(call.tool))
         let reply = try Reply(Receipt(id: job.id, receipt: receipt))
         if let key {
             try db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?)",
@@ -378,10 +411,14 @@ package final class Store: @unchecked Sendable {
     }
 
     package func job(_ id: String) throws -> Job {
+        try withJob(id) { $0 }
+    }
+
+    func withJob<T>(_ id: String, _ read: (Job) throws -> T) throws -> T {
         try lock.withLock {
             guard let job = try db.query("SELECT state FROM tasks WHERE id = ?", [id],
                                          map: { try $0.decode(Job.self) }).first else { throw Failure.missing }
-            return job
+            return try read(job)
         }
     }
 

@@ -76,7 +76,7 @@ final class ACP: Sendable {
         self.directory = directory
         let result = try request(1, "initialize",
             ["protocolVersion": 1, "clientCapabilities": Object(),
-             "clientInfo": ["name": "bacchetta", "version": "0.6.0"]])
+             "clientInfo": ["name": "bacchetta", "version": "0.7.0"]])
         if peer == .grok {
             try Self.checkGrok(result)
             return
