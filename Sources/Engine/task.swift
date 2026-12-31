@@ -26,6 +26,13 @@ package struct Job: Identifiable, Codable, Sendable {
     package var result: String?
     package var unread = false
     package var review: Review?
+    // Metadata belongs to the local history, never to the worker's prompt.
+    package var skills: [SkillUse]?
+
+    mutating func record(_ skill: SkillUse?) {
+        guard let skill else { return }
+        skills = (skills ?? []) + [skill]
+    }
 
     init(registration: Registration, text: String, materials: [Material]) throws {
         self.init(text: text, seconds: 0, now: Date().timeIntervalSince1970)

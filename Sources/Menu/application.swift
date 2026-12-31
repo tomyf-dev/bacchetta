@@ -59,6 +59,8 @@ final class MenuModel {
     var usage: Usage? { reports[reviewer] }
     var working = false
     var settings = false
+    var showingLibrary = false
+    @ObservationIgnored lazy var library = LibraryEditor(store: store)
     var removing = false
     var cancelling = false
     var confirmedSearch: UUID?
@@ -102,7 +104,7 @@ final class MenuModel {
     func start(_ listener: Listener) {
         listener.start { [store] call in
             let reply = store.respond(call)
-            if !reply.isError, call.tool != .agents, call.tool != .list, call.tool != .detail {
+            if !reply.isError, [.create, .pair, .search, .append, .finish, .read].contains(call.tool) {
                 Task { @MainActor in
                     self.refresh()
                     if call.tool == .create || call.tool == .finish { self.schedule() }

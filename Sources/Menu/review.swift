@@ -43,6 +43,7 @@ struct ReviewPanel: View {
                             Text(turn.delivery.rawValue).font(.caption)
                                 .foregroundStyle(turn.delivery == .pending ? Color.orange : Color.secondary)
                         }
+                        SkillLabel(job: job, number: turn.number)
                         if turn.delivery != .discarded {
                             Text(verbatim: turn.prompt).fixedSize(horizontal: false, vertical: true)
                             if let root = account.root {

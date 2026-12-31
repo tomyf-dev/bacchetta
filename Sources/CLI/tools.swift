@@ -11,8 +11,17 @@ extension Tool {
         let fields: [String: String]
         let required: [String]
         switch self {
+        case .context:
+            description = "担当を選ぶ前に全プロジェクト共通の好みとスキル一覧の差分を取得。空なら変更なし。removed・replaces の旧版は使わない。フックがなくても利用可。"
+            fields = ["topic": "現在の用途。共通の好みは常に対象。両方必要な場合だけ both。",
+                      "restore": "要約などで抜けた場合に限り、話題に合う好み（memory）かスキル一覧（skills）を再取得。両方は all。"]
+            required = ["topic"]
+        case .skill:
+            description = "このチャットで選んだ1件の必要能力・手順・返す結果を最新版に限り取得する。利用者の指名や送信承認を上書きしない。古い場合は get_context で一覧を確認。"
+            fields = ["ref": "Bacchetta のスキル一覧にある版つきの ref をそのまま指定。"]
+            required = ["ref"]
         case .agents:
-            description = "登録済みの担当、モデル・エフォートと直近の利用可否を確認。依頼前に参照。利用枠照会や外部通信なし。"
+            description = "登録済みの担当、モデル・エフォートと直近の利用可否を確認。指名がなければ、担当を選ぶ前に get_context で該当する話題の差分を確認。外部通信なし。"
             fields = [:]
             required = []
         case .create:
@@ -51,6 +60,13 @@ extension Tool {
             required = ["id"]
         }
         var properties = fields.mapValues { ["type": "string", "description": $0] as [String: Any] }
+        if self == .context {
+            properties["topic"]?["enum"] = ["common", "review", "search", "both"]
+            properties["restore"]?["enum"] = ["memory", "skills", "all"]
+        }
+        if [.create, .pair, .search, .append].contains(self) {
+            properties["skill"] = ["type": "string", "description": "この依頼で使用した read_skill の ref。未使用なら省略。手順の自動添付なし。"]
+        }
         if self == .create { properties["agent"]?["enum"] = ["mock", "claude", "agy", "codex"] }
         if self == .pair { properties["agents"]?["enum"] = ["claude,agy", "claude,codex", "agy,codex"] }
         let schema: [String: Any] = [

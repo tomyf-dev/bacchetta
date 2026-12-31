@@ -93,6 +93,79 @@ def rejected(env):
     assert result.returncode == 1 and result.stderr and not result.stdout
 
 
+def exercise_hooks(env, database):
+    def hook(chat, prompt="", **params):
+        data = dict(hook_event_name="UserPromptSubmit", session_id=chat, prompt=prompt)
+        data.update(params)
+        result = subprocess.run([CLI, "hook"], env=env, input=json.dumps(data), text=True,
+                                capture_output=True, check=True, timeout=6)
+        assert not result.stderr
+        obj = json.loads(result.stdout)
+        if not obj:
+            return {}
+        out = obj["hookSpecificOutput"]
+        assert out["hookEventName"] == data["hook_event_name"]
+        return json.loads(out["additionalContext"].splitlines()[-1])
+
+    assert not hook("topic", "X 検索")  # App is offline.
+    skill = dict(name="検証", purpose="用途", requires="必要な能力", steps="手順の本文", result="返す結果")
+    entries = [dict(memory=dict(scope=scope, text=scope + "-preference"))
+               for scope in ("common", "search", "review")] + [dict(skill={"_0": skill})]
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        for entry in entries:
+            db.execute("INSERT INTO library(version, content) VALUES(1, ?)", (json.dumps(entry),))
+    with running(env):
+        assert not hook(None, "レビュー")
+        assert not hook("topic", "レビュー", thread_id="other")
+        assert not hook("topic", "レビュー", agent_id="child")
+        assert not hook("topic", "レビュー", hook_event_name="Stop")
+        assert not hook("topic", "レビュー", hook_event_name="SessionStart", source="resume")
+        assert not hook("topic", "X" * 1_048_577)
+        first = hook("topic", "Ｘ で検索。discard-prompt-fixture")
+        assert [row["ref"] for row in first["added"]] == ["m1.1", "m2.1", "s4.1"]
+        assert set(first["added"][-1]) == {"ref", "name", "purpose"}
+        assert not hook("topic", "X 検索")
+        assert hook("topic", "この変更、リリースして大丈夫？") == {
+            "added": [dict(memory="review-preference", scope="review", ref="m3.1")]}
+        assert [i["ref"] for i in hook("other-topic", "Codex でレビュー")["added"]] == ["m1.1", "m3.1", "s4.1"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            same = list(pool.map(lambda _: hook("simultaneous", "レビュー"), range(4)))
+        assert sum(bool(change) for change in same) == 1
+        call(env, None, "get_context", dict(topic="review"), error=True)
+        call(env, "topic", "get_context", dict(topic="search", restore="reset"), error=True)
+        call(env, "topic", "get_context", dict(topic="review", text="reject"), error=True)
+        call(env, "topic", "read_skill", dict(ref="m1.1"), error=True)
+        opened = call(env, "topic", "read_skill", dict(ref="s4.1"))
+        assert opened["steps"] == skill["steps"]
+        args = dict(key="using-skill", query="Swift", skill="s4.1")
+        call(env, "other-topic", "search_x", args, error=True)
+        task = call(env, "topic", "search_x", args)
+        detail = call(env, "topic", "get_task", dict(id=task["id"]))
+        assert detail["history"][0]["text"] == "Swift"
+        assert detail["skills"] == [dict(name="検証", ref="s4.1", number=1)]
+        assert "preference" not in str(detail) and skill["steps"] not in str(detail)
+        assert call(env, "topic", "get_context", dict(topic="both")) == {}
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        assert b"discard-prompt-fixture" not in database.read_bytes()
+        assert all("preference" not in s and "検証" not in s
+                   for (s,) in db.execute("SELECT state FROM shared_versions"))
+        db.execute("DELETE FROM library WHERE id=2")
+        db.execute("UPDATE library SET version=2 WHERE id=4")
+    with running(env):
+        delta = hook("topic", "X で検索")
+        assert delta["removed"] == ["m2.1"] and delta["changed"][0]["replaces"] == "s4.1"
+        assert "added" not in delta
+        assert call(env, "topic", "search_x", args) == task
+        call(env, "topic", "search_x", dict(args, key="outdated"), error=True)
+        call(env, "topic", "read_skill", dict(ref="s4.2"))
+        reset = hook("topic", hook_event_name="SessionStart", source="compact")
+        assert reset["reset"] and [i["ref"] for i in reset["added"]] == ["m1.1", "s4.2"]
+        call(env, "topic", "search_x", dict(args, key="unopened", skill="s4.2"), error=True)
+        assert call(env, "no-hook", "get_context", dict(topic="review"))["added"]
+        assert call(env, "no-hook", "create_task", dict(agent="claude", key="plain", text="確認"))["id"]
+        assert not call(env, "no-hook", "get_context", dict(topic="review"))
+
+
 def exercise(root):
     home = root / "data"
     env = dict(HOME=str(root), BACCHETTA_HOME=str(home), PATH="/usr/bin:/bin")
@@ -326,6 +399,7 @@ def exercise(root):
         assert not (home / "codex").exists()  # No CLI launch before approval.
         assert len(invoke("parent", "list_tasks", {})["items"]) == 5
 
+    exercise_hooks(env, database)
     endpoint.unlink()
     endpoint.write_text("keep")
     rejected(env)
@@ -365,4 +439,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
         exercise(Path(folder))
     assert not Path(folder).exists()
-    print("OK: stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries")
+    print("OK: stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries, hooks, skills")

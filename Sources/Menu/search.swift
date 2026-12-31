@@ -26,6 +26,7 @@ struct SearchPanel: View {
                             Spacer()
                             Text(turn.delivery.rawValue).font(.caption).foregroundStyle(.secondary)
                         }
+                        SkillLabel(job: job, number: turn.number)
                         if turn.delivery != .discarded {
                             Text(verbatim: turn.text).font(.system(.body, design: .monospaced))
                                 .fixedSize(horizontal: false, vertical: true)

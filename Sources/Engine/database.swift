@@ -28,6 +28,14 @@ final class Database {
             )
             """)
         try execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        try execute("""
+            CREATE TABLE IF NOT EXISTS library (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                version INTEGER NOT NULL,
+                content TEXT NOT NULL
+            )
+            """)
+        try execute("CREATE TABLE IF NOT EXISTS shared_versions (thread TEXT PRIMARY KEY, state TEXT NOT NULL)")
         try execute("CREATE INDEX IF NOT EXISTS by_thread ON tasks(thread)")
         try execute("CREATE INDEX IF NOT EXISTS by_wake ON tasks(wake) WHERE wake IS NOT NULL")
         try execute("""

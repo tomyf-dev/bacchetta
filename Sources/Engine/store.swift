@@ -52,6 +52,20 @@ package final class Store: @unchecked Sendable {
         }
     }
 
+    private var library: Library { Library(db: db) }
+
+    package func libraryItems() throws -> [LibraryItem] {
+        try lock.withLock { try library.items() }
+    }
+
+    package func save(_ content: Content, replacing item: LibraryItem? = nil) throws {
+        try lock.withLock { try db.transaction { try library.save(content, replacing: item) } }
+    }
+
+    package func delete(_ item: LibraryItem) throws {
+        try lock.withLock { try db.transaction { try library.delete(item) } }
+    }
+
     package func respond(_ call: Call) -> Reply {
         do {
             guard Call.validID(call.thread) else { throw Failure.identity }
@@ -73,6 +87,8 @@ package final class Store: @unchecked Sendable {
             }
             return try lock.withLock {
                 switch call.tool {
+                case .context: return try db.transaction { try library.context(call) }
+                case .skill: return try db.transaction { try library.open(call) }
                 case .agents:
                     guard call.arguments.isEmpty else { throw Failure.invalid }
                     let agents = try Reviewer.allCases.compactMap { reviewer -> [String: String]? in
@@ -112,10 +128,10 @@ package final class Store: @unchecked Sendable {
         let reviewers: [Reviewer]
         switch call.tool {
         case .search:
-            guard Set(args.keys) == ["key", "query"] else { throw Failure.invalid }
+            guard Set(args.keys).subtracting(["skill"]) == ["key", "query"] else { throw Failure.invalid }
             reviewers = [.grok]
         case .pair:
-            guard args.keys.allSatisfy({ ["key", "text", "files", "diff", "agents"].contains($0) }) else { throw Failure.invalid }
+            guard args.keys.allSatisfy({ ["key", "text", "files", "diff", "agents", "skill"].contains($0) }) else { throw Failure.invalid }
             switch args["agents"] ?? "claude,agy" {
             case "claude,agy": reviewers = [.claude, .agy]
             case "claude,codex": reviewers = [.claude, .codex]
@@ -123,11 +139,11 @@ package final class Store: @unchecked Sendable {
             default: throw Failure.invalid
             }
         case .create:
-            guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff"].contains($0) }),
+            guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff", "skill"].contains($0) }),
                   let reviewer = Reviewer(rawValue: args["agent"] ?? ""), reviewer != .grok else { throw Failure.invalid }
             reviewers = [reviewer]
         case .append:
-            let extras = Set(args.keys).intersection(["files", "diff"])
+            let extras = Set(args.keys).intersection(["files", "diff", "skill"])
             let job = try target(call, keys: extras.union(["id", "key", "text"]))
             guard let pinned = job.review?.registration, pinned.reviewer != .grok,
                   let current = try registered(pinned.reviewer), pinned.sameAccount(current), pinned.root == current.root
@@ -208,8 +224,10 @@ package final class Store: @unchecked Sendable {
             guard let key, let text = args["text"] else { throw Failure.invalid }
             let accounts = try recipients(call)
             var jobs = try accounts.map { try Job(registration: $0, text: text, materials: materials) }
+            let skill = try library.selected(call, number: 1)
             let ids = jobs.map(\.id)
             for i in jobs.indices {
+                jobs[i].record(skill)
                 jobs[i].review?.peerID = ids[1 - i]
                 try save(jobs[i], owner: call.thread, insert: true)
             }
@@ -227,16 +245,16 @@ package final class Store: @unchecked Sendable {
             job = try Job(registration: account, text: text, materials: materials)
             receipt = "未送信。メニューで内容を確認し送信してください。"
         case .create:
-            guard args.keys.allSatisfy({ ["agent", "key", "text", "seconds"].contains($0) }),
+            guard args.keys.allSatisfy({ ["agent", "key", "text", "seconds", "skill"].contains($0) }),
                   args["agent"] == "mock", let text = args["text"],
                   let seconds = Int(args["seconds"] ?? "30"), (0...3600).contains(seconds)
             else { throw Failure.invalid }
             job = Job(text: text, seconds: seconds, now: Date().timeIntervalSince1970)
             receipt = "受付済み（模擬担当へ未送信）"
         case .append:
-            let extras = Set(args.keys).intersection(["files", "diff"])
+            let extras = Set(args.keys).intersection(["files", "diff", "skill"])
             job = try target(call, keys: extras.union(["id", "key", "text"]))
-            guard extras.isEmpty || job.review != nil else { throw Failure.invalid }
+            guard extras.subtracting(["skill"]).isEmpty || job.review != nil else { throw Failure.invalid }
             guard let text = args["text"] else { throw Failure.invalid }
             try job.append(text)
             if job.review != nil {
@@ -259,6 +277,7 @@ package final class Store: @unchecked Sendable {
         default: throw Failure.invalid
         }
 
+        if isMessage { job.record(try library.selected(call, number: job.messages.count)) }
         try save(job, owner: call.thread, insert: call.tool == .create || call.tool == .search)
         let reply = try Reply(Receipt(id: job.id, receipt: receipt))
         if let key {
@@ -367,13 +386,19 @@ package final class Store: @unchecked Sendable {
     }
 
     @discardableResult
-    func update<T>(_ id: String, _ change: (inout Job, inout Review, Registration?) throws -> T) throws -> T {
+    func update<T>(_ id: String, validating pending: UUID? = nil, _ change: (inout Job, inout Review, Registration?) throws -> T) throws -> T {
         try lock.withLock {
             try db.transaction {
                 guard let row = try db.query("SELECT thread, state FROM tasks WHERE id = ?", [id], map: {
                     (try $0.text(0), try $0.decode(Job.self, 1))
                 }).first, var review = row.1.review else { throw Failure.missing }
                 var job = row.1
+                if let pending {
+                    guard let turn = review.pending, turn.id == pending else { throw Channel.mismatch }
+                    if let use = job.skills?.first(where: { $0.number == turn.number }) {
+                        try library.checkPending(use)
+                    }
+                }
                 let reviewer = review.registration.reviewer
                 guard job.agent == reviewer.title else { throw Failure.storage }
                 let value = try change(&job, &review, registered(reviewer))

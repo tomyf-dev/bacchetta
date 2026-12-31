@@ -65,7 +65,7 @@ package final class Runner: @unchecked Sendable {
         let id = snapshot.id
         let token = shown.attempt ?? UUID()
         let first = !shown.active
-        let turn = try store.update(id) { job, review, account -> Turn in
+        let turn = try store.update(id, validating: shown.pending?.id) { job, review, account -> Turn in
             guard ![.cancelled, .checking, .verifying].contains(job.status), !review.busy, shown.attempt == review.attempt,
                   shown.registration == review.registration, shown.instruction == review.instruction,
                   shown.pending?.prompt == review.pending?.prompt,
@@ -144,7 +144,7 @@ package final class Runner: @unchecked Sendable {
                   channel.codex == nil || channel.codex?.thread == actual,
                   actual == session || (assignsID && snapshot.sessionID == nil) else { throw Channel.mismatch }
             // Commit before writing. A crash here must never trigger an automatic resend.
-            try store.update(id) { job, r, current in
+            try store.update(id, validating: turn.id) { job, r, current in
                 guard r.attempt == token, r.checking == turn.id, r.pending?.id == turn.id,
                       let index = r.turns.firstIndex(where: { $0.id == turn.id }),
                       r.turns[index].prompt.utf8.elementsEqual(turn.prompt.utf8),

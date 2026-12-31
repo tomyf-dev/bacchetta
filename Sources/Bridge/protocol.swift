@@ -2,6 +2,8 @@ import Foundation
 
 package enum Tool: String, Codable, CaseIterable, Sendable {
     case agents = "list_agents"
+    case context = "get_context"
+    case skill = "read_skill"
     case create = "create_task"
     case pair = "request_reviews"
     case search = "search_x"

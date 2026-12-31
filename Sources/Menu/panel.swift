@@ -23,7 +23,15 @@ struct Panel: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                if model.settings {
+                if model.showingLibrary {
+                    Button {
+                        if model.library.editing { model.library.load() }
+                        else { model.showingLibrary = false }
+                    } label: {
+                        Label(model.library.editing ? "キャンセル" : "一覧", systemImage: "chevron.left")
+                    }
+                    Text("メモリとスキル").bold()
+                } else if model.settings {
                     Button { model.settings = false; model.feedback = nil } label: { Label("一覧", systemImage: "chevron.left") }
                         .disabled(model.working)
                     Text(model.reviewer.title).bold()
@@ -36,7 +44,9 @@ struct Panel: View {
                 Text("進行中 \(model.active)　未読 \(model.unread)").monospacedDigit()
             }
             if let problem = model.problem { Text(problem).foregroundStyle(.red) }
-            if model.settings {
+            if model.showingLibrary {
+                LibraryPanel(editor: model.library)
+            } else if model.settings {
                 AccountPanel(model: model)
             } else if let entry = model.selected, let job = model.detail {
                 if let review = job.review {
@@ -81,7 +91,18 @@ struct Panel: View {
             }
             Divider()
             HStack {
-                Text("依頼は担当ごとに確認して送信").foregroundStyle(.secondary)
+                if model.showingLibrary {
+                    Text("全プロジェクト共通 · この Mac に保存").foregroundStyle(.secondary)
+                } else if !model.settings && model.selected == nil {
+                    Button {
+                        model.library.load()
+                        model.showingLibrary = true
+                    } label: {
+                        Label("メモリとスキル", systemImage: "books.vertical")
+                    }.controlSize(.small)
+                } else {
+                    Text("依頼は担当ごとに確認して送信").foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("終了") { NSApplication.shared.terminate(nil) }
             }.font(.caption)
@@ -118,6 +139,7 @@ struct Panel: View {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(job.messages.indices, id: \.self) { index in
                     let state = job.status == .queued ? "送信待ち" : job.status == .running ? "受付済み" : "反映済み"
+                    SkillLabel(job: job, number: index + 1)
                     message(index == 0 ? "依頼" : "追記 \(index) ・ \(state)", job.messages[index])
                 }
                 if let result = job.result { message("模擬担当からの結果", result) }
