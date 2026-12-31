@@ -246,6 +246,47 @@ def exercise(root):
                 assert json.loads(row)["review"]["turns"][0]["materials"][0]["content"] == "replacement"
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
+    search = dict(key="x1", query="from:sample Swift since:2026-04-05 until:2026-04-06")
+    with running(env):
+        invoke("X", "search_x", search, error=True)
+    grok = dict(id=str(uuid.uuid4()), model="grok-4.7", effort="medium",
+                login=dict(binary="/test/grok", email="x@example.invalid", organization="grok-example", plan="SuperGrok"))
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO settings VALUES ('grok', ?)", (json.dumps(grok),))
+    with running(env):
+        agents = invoke("X", "list_agents", {})["agents"]
+        assert [a["agent"] for a in agents] == ["claude", "agy", "grok"]
+        assert "example.invalid" not in str(agents)
+        invoke(None, "search_x", search, error=True)
+        invoke("X", "create_task", dict(key="x1", text="Swift", agent="grok"), error=True)
+        for name in ("files", "diff", "history", "approved"):
+            invoke("X", "search_x", dict(search, **{name: "notes.md"}), error=True)
+        invoke("X", "search_x", dict(search, query="Swift\nnotes"), error=True)
+        assert not invoke("X", "list_tasks", {})["items"]
+        with ThreadPoolExecutor() as pool:
+            results = [pool.submit(invoke, "X", "search_x", search) for _ in range(3)]
+            first = results[0].result()
+            assert all(result.result() == first for result in results)
+        assert len(invoke("X", "list_tasks", {})["items"]) == 1
+        other = invoke("other", "search_x", search)
+        assert first["id"] != other["id"]
+        invoke("X", "search_x", dict(search, query="changed"), error=True)
+        invoke("other", "get_task", dict(id=first["id"]), error=True)
+        invoke("other", "mark_read", dict(id=first["id"]), error=True)
+        invoke("X", "append_task", dict(id=first["id"], key="x2", text="Swift", diff="notes.md"), error=True)
+        invoke("X", "finish_mock", dict(id=first["id"]), error=True)
+    with running(env):
+        assert invoke("X", "search_x", search) == first
+        detail = invoke("X", "get_task", dict(id=first["id"]))
+        assert detail["model"] == "grok-4.7" and detail["task"]["waiting"]
+        assert len(detail["history"]) == 1 and detail["history"][0]["text"] == search["query"]
+        assert all(value not in str(detail) for value in ["example.invalid", "/test/grok", "local-only fixture"])
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            state, = db.execute("SELECT state FROM tasks WHERE id=?", (first["id"],)).fetchone()
+            assert "sessionID" not in json.loads(state)
+            assert json.loads(state)["review"]["turns"][0]["materials"] == []
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
     endpoint.unlink()
     endpoint.write_text("keep")
     rejected(env)
@@ -269,7 +310,8 @@ def exercise(root):
         server.listen()
         server.settimeout(5)
         with ThreadPoolExecutor() as pool:
-            for name, args in [("create_task", create), ("append_task", note), ("request_reviews", pair)]:
+            for name, args in [("create_task", create), ("append_task", note), ("request_reviews", pair),
+                               ("search_x", search)]:
                 future = pool.submit(invoke, "A", name, args, True)
                 conn, _ = server.accept()
                 with conn:
@@ -284,4 +326,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
         exercise(Path(folder))
     assert not Path(folder).exists()
-    print("OK: stdio, socket, permissions, isolation, paired reviews, replay, restart, no automatic retries")
+    print("OK: stdio, socket, permissions, isolation, paired reviews, X search approval, replay, restart, no automatic retries")

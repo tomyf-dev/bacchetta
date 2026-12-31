@@ -5,6 +5,7 @@ import Foundation
 // One reader per child. Discard diagnostics: they can contain paths and account data.
 final class Child: @unchecked Sendable {
     private let process = Process()
+    private let cleanup: (@Sendable () -> Void)?
     private let input = Pipe()
     private let output = Pipe()
     private var buffer = Data()
@@ -14,7 +15,8 @@ final class Child: @unchecked Sendable {
     private static let failed = Failure("子プロセスとの通信が途切れました。")
 
     init(_ executable: String, _ arguments: [String], at directory: String,
-         environment: [String: String]) throws {
+         environment: [String: String], cleanup: (@Sendable () -> Void)? = nil) throws {
+        self.cleanup = cleanup
         process.executableURL = URL(fileURLWithPath: executable)
         process.currentDirectoryURL = URL(fileURLWithPath: directory)
         process.arguments = arguments
@@ -28,7 +30,7 @@ final class Child: @unchecked Sendable {
         _ = fcntl(fd, F_SETFL, O_NONBLOCK)
     }
 
-    deinit { stop() }
+    deinit { stop(); cleanup?() }
 
     func stop() {
         stopped.withLock {

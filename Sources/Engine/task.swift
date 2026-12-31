@@ -85,10 +85,12 @@ package struct Summary: Identifiable, Codable, Sendable {
     package let notes: Int
     package let waiting: Bool?
     package let peerID: String?
+    package let searchStatus: XResult.Status?
 
     init(_ job: Job) {
         id = job.id
         peerID = job.review?.peerID
+        searchStatus = job.status == .completed ? job.review?.turns.last(where: { $0.search != nil })?.search?.status : nil
         agent = job.agent
         created = job.created
         status = job.status

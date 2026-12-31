@@ -6,6 +6,7 @@ import Foundation
 final class ACP: Sendable {
     let child: Child
     let directory: String
+    let peer: Reviewer
     static let denied = Failure("静的レビューの範囲外の操作を拒否しました。")
     static let unavailable = Failure("指定したモデル・エフォート・確認モードを使用できません。代替は使いません。")
     static let unconfirmed = Failure("Antigravity の本文と会話履歴を照合できません。自動再送しません。")
@@ -69,13 +70,18 @@ final class ACP: Sendable {
         }
     }
 
-    init(child: Child, directory: String) throws {
+    init(child: Child, directory: String, peer: Reviewer = .agy) throws {
+        self.peer = peer
         self.child = child
         self.directory = directory
         let result = try request(1, "initialize",
             ["protocolVersion": 1, "clientCapabilities": Object(),
-             "clientInfo": ["name": "bacchetta", "version": "0.3.0"]])
-        guard result["protocolVersion"] as? Int == 1, let info = result["agentInfo"] as? Object,
+             "clientInfo": ["name": "bacchetta", "version": "0.4.0"]])
+        if peer == .grok {
+            try Self.checkGrok(result)
+            return
+        }
+        guard peer == .agy, result["protocolVersion"] as? Int == 1, let info = result["agentInfo"] as? Object,
               info["name"] as? String == "Antigravity ACP Server", info["version"] as? String == "1.6.7",
               let capabilities = result["agentCapabilities"] as? Object,
               flag(capabilities["loadSession"], is: true) else { throw Channel.mismatch }
@@ -86,7 +92,12 @@ final class ACP: Sendable {
     }
 
     func send(_ turn: Turn, session: String, instruction: String) throws {
-        let params: Object = ["sessionId": session, "prompt": [["type": "text", "text": Self.prompt(instruction, turn)]]]
+        if peer == .grok {
+            guard turn.isQuery == true, turn.materials.isEmpty, instruction == XQuery.instruction else { throw Self.denied }
+            _ = try XQuery(turn.text)
+        } else if turn.isQuery == true { throw Self.denied }
+        let text = peer == .grok ? turn.text : Self.prompt(instruction, turn)
+        let params: Object = ["sessionId": session, "prompt": [["type": "text", "text": text]]]
         try child.send(["jsonrpc": "2.0", "id": 100 + turn.number, "method": "session/prompt", "params": params])
     }
 
@@ -100,15 +111,24 @@ final class ACP: Sendable {
     // outstanding JSON-RPC request ID. Neither is inferred from arrival order.
     func notification(_ event: Object, session: String?) throws -> Object? {
         guard event["jsonrpc"] as? String == "2.0" else { throw Channel.mismatch }
-        guard let method = event["method"] as? String else { return nil }
+        guard let method = event["method"] as? String else {
+            // Grok can also send an unsolicited string-ID reload acknowledgement.
+            // Our outstanding requests always have numeric IDs.
+            if peer == .grok, event["id"] is String,
+               let wrapper = event["result"] as? Object, wrapper["result"] is Object {
+                return [:]
+            }
+            return nil
+        }
         if let id = event["id"] {
             if method == "session/request_permission" {
                 try child.send(["jsonrpc": "2.0", "id": id, "result": ["outcome": ["outcome": "cancelled"]]])
             } else {
                 try child.send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Not supported"]])
             }
-            throw Self.denied
+            throw peer == .grok ? XSearchEvidence.denied : Self.denied
         }
+        if peer == .grok { return try xNotification(method, event, session: session) }
         guard method == "session/update", let params = event["params"] as? Object,
               let source = params["sessionId"] as? String, UUID(uuidString: source) != nil,
               session == nil || session == source, let update = params["update"] as? Object,
@@ -123,7 +143,7 @@ final class ACP: Sendable {
         }
     }
 
-    private func request(_ id: Int, _ method: String, _ params: Object,
+    func request(_ id: Int, _ method: String, _ params: Object,
                          onUpdate: (Object) throws -> Void = { _ in }) throws -> Object {
         let deadline = ContinuousClock.now + .seconds(30)
         try child.send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])

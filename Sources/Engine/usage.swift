@@ -89,8 +89,54 @@ package struct Usage: Sendable {
         limits = parsed
     }
 
+    // "STATE_NONE" is not proof that auto top-up is disabled. Require
+    // the menu confirmation as well as an unspent, zero prepaid balance.
+    init(grok report: Object, now: Date = Date()) throws {
+        reviewer = .grok
+        let missing = Failure("Grok の週次枠を確認できません。ログインと利用枠を確認してください。")
+        guard let config = report["config"] as? Object, let period = config["currentPeriod"] as? Object,
+              period["type"] as? String == "USAGE_PERIOD_TYPE_WEEKLY" else { throw missing }
+        func instant(_ raw: Any?) -> Date? {
+            guard let text = raw as? String else { return nil }
+            let iso = ISO8601DateFormatter()
+            if let date = iso.date(from: text) { return date }
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return iso.date(from: text)
+        }
+        let start = instant(period["start"]), reset = instant(period["end"])
+        var remaining: Double?
+        if let raw = config["creditUsagePercent"], !(raw is NSNull) {
+            guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                  (0...100).contains(value.doubleValue) else { throw missing }
+            remaining = 100 - value.doubleValue
+        }
+        limits = [Limit(kind: "grok-week", model: nil, title: "Grok · 週", remaining: remaining,
+                        reset: reset, severity: nil)]
+        func zero(_ value: Any?) -> Bool {
+            guard let object = value as? Object else { return false }
+            if let n = object["val"] as? NSNumber { return CFGetTypeID(n) != CFBooleanGetTypeID() && n.doubleValue == 0 }
+            return object["val"] as? String == "0"
+        }
+        guard let start, let reset, start <= now, now < reset,
+              abs(reset.timeIntervalSince(start) - 604_800) < 1,
+              instant(config["billingPeriodStart"]) == start, instant(config["billingPeriodEnd"]) == reset,
+              flag(config["isUnifiedBillingUser"], is: true),
+              let additional = config["additionalUsageLimit"] as? Object,
+              additional["state"] as? String == "STATE_NONE", zero(additional["spent"]),
+              zero(config["prepaidBalance"]), config["onDemandCap"] == nil, config["onDemandUsed"] == nil,
+              !config.keys.contains(where: { $0.lowercased().contains("auto") })
+        else { extraDisabled = false; return }
+        extraDisabled = true
+    }
+
     func requireNormal(_ model: Model) throws {
         guard reviewer == model.reviewer else { throw Failure.invalid }
+        if reviewer == .grok {
+            guard let remaining = limits.first?.remaining else { throw Failure("Grok の週次枠の残量を確認できません。") }
+            guard remaining > 0 else { throw Failure("Grok の週次枠が上限です。回復後に再開してください。") }
+            guard extraDisabled else { throw Failure("Grok の対象期間・課金先・追加利用の条件を確認できないため保留しました。") }
+            return
+        }
         if reviewer == .agy {
             guard extraDisabled else { throw Failure("Google の追加クレジットが無効と確認できないため保留しました。") }
             let applicable = limits.filter { $0.model == "Gemini" }

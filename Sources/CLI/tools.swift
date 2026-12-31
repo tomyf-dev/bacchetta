@@ -20,6 +20,10 @@ extension Tool {
             fields = ["agent": "claude（登録済みの Claude Code）、agy（登録済みの Antigravity）または mock", "key": key, "text": text,
                       "files": files, "diff": diff, "seconds": "mock 限定。作業秒数を文字列で指定。既定30、1〜3600、0は明示的な完了まで待機。"]
             required = ["agent", "key", "text"]
+        case .search:
+            description = "登録済みの Grok で公開 X 投稿を検索するタスクを作る。検索条件だけを渡し、メニューでの承認前は送信しない。結果は get_task で取得。裏付けのある該当なしと、確認できない場合を区別する。"
+            fields = ["key": key, "query": "検索語の AND 検索。空白区切り、フレーズは半角二重引用符。from:投稿者、since:YYYY-MM-DD（含む）、until:YYYY-MM-DD（含まない）を各1つまで。UTC。例 from:OpenAI Codex since:2025-05-01。検索条件以外の指示・履歴・ファイルは禁止。"]
+            required = ["key", "query"]
         case .pair:
             description = "Claude Code と Antigravity の両方に同じ設計案・指定資料・差分を依頼。資料を一度だけ取得し担当別のIDを即時に返す。メニューで個別に承認。各IDで結果と保留理由を確認し、回答は担当別に扱う。"
             fields = ["key": key, "text": text, "files": files, "diff": diff]
@@ -29,11 +33,11 @@ extension Tool {
             fields = ["before": "前ページの next の値"]
             required = []
         case .detail:
-            description = "このチャットの依頼と追記を順に読み、質問と回答、進捗・根拠・未確認範囲を確認する。資料原文はメニューのみ。既読にはしない。"
+            description = "このチャットの依頼と追記を順に読み、質問と回答、進捗・根拠・未確認範囲を確認する。X検索は history[].search の status と detail を確認し、posts の照合済みURL・投稿者・日時・抜粋を根拠にする。empty 以外は0件と断定しない。資料原文はメニューのみ。既読にはしない。"
             fields = ["id": id]
             required = ["id"]
         case .append:
-            description = "指定した会話だけに追記・質問回答。レビューは担当ごとに毎回メニューで承認。mock は完了前のみ。送信待ち・受付と、完了時の回答への反映は別。"
+            description = "指定した会話だけに追記・質問回答。Grok の場合は text に変更後の検索条件全体だけを指定し、files と diff は禁止。担当ごとに毎回メニューで承認。mock は完了前のみ。送信待ち・受付と、完了時の回答への反映は別。"
             fields = ["id": id, "key": key, "text": text, "files": files, "diff": diff]
             required = ["id", "key", "text"]
         case .read:

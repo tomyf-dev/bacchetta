@@ -111,17 +111,20 @@ package final class Store: @unchecked Sendable {
         let args = call.arguments
         let reviewers: [Reviewer]
         switch call.tool {
+        case .search:
+            guard Set(args.keys) == ["key", "query"] else { throw Failure.invalid }
+            reviewers = [.grok]
         case .pair:
             guard args.keys.allSatisfy({ ["key", "text", "files", "diff"].contains($0) }) else { throw Failure.invalid }
             reviewers = [.claude, .agy]
         case .create:
             guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff"].contains($0) }),
-                  let reviewer = Reviewer(rawValue: args["agent"] ?? "") else { throw Failure.invalid }
+                  let reviewer = Reviewer(rawValue: args["agent"] ?? ""), reviewer != .grok else { throw Failure.invalid }
             reviewers = [reviewer]
         case .append:
             let extras = Set(args.keys).intersection(["files", "diff"])
             let job = try target(call, keys: extras.union(["id", "key", "text"]))
-            guard let pinned = job.review?.registration,
+            guard let pinned = job.review?.registration, pinned.reviewer != .grok,
                   let current = try registered(pinned.reviewer), pinned.sameAccount(current), pinned.root == current.root
             else { throw Failure.invalid }
             return [current]
@@ -183,11 +186,11 @@ package final class Store: @unchecked Sendable {
 
     private func mutate(_ call: Call, _ materials: [Material]) throws -> Reply {
         let args = call.arguments
-        let isMessage = [.create, .pair, .append].contains(call.tool)
+        let isMessage = [.create, .pair, .search, .append].contains(call.tool)
         let request = try Reply(call).text
         let key = args["key"]
         if isMessage {
-            guard let key, Call.validID(key), let text = args["text"],
+            guard let key, Call.validID(key), let text = args[call.tool == .search ? "query" : "text"],
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !text.utf8.contains(0), text.utf8.count <= 8192 else { throw Failure.invalid }
             if let previous = try replay(call, key) { return previous }
@@ -209,6 +212,11 @@ package final class Store: @unchecked Sendable {
             try db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?)",
                            [call.thread, key, fingerprint(request), try Reply(reply).text])
             return reply
+        case .search:
+            guard let query = args["query"], let account = try recipients(call).first, materials.isEmpty
+            else { throw Failure.invalid }
+            job = try Job(registration: account, text: query, materials: [])
+            receipt = "未送信。メニューで検索条件と通常枠の使用を確認してください。"
         case .create where args["agent"] != "mock":
             guard let text = args["text"], let account = try recipients(call).first else { throw Failure.invalid }
             job = try Job(registration: account, text: text, materials: materials)
@@ -246,7 +254,7 @@ package final class Store: @unchecked Sendable {
         default: throw Failure.invalid
         }
 
-        try save(job, owner: call.thread, insert: call.tool == .create)
+        try save(job, owner: call.thread, insert: call.tool == .create || call.tool == .search)
         let reply = try Reply(Receipt(id: job.id, receipt: receipt))
         if let key {
             try db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?)",
@@ -319,7 +327,7 @@ package final class Store: @unchecked Sendable {
             if let usage {
                 do {
                     try usage.requireNormal(account.model)
-                    status = "通常枠を確認済み。メニュー承認時に再確認します。"
+                    status = account.reviewer == .grok ? "週次枠あり。自動チャージの手動確認が必要です。" : "通常枠を確認済み。メニュー承認時に再確認します。"
                 } catch { status = (error as? Failure)?.message ?? "保留" }
             } else {
                 status = "利用可否を確認できません。ログイン・設定・利用枠をメニューで確認してください。"
@@ -333,9 +341,10 @@ package final class Store: @unchecked Sendable {
         try lock.withLock {
             let old = try registered(reviewer)
             if let value {
-                let other: Reviewer = reviewer == .claude ? .agy : .claude
-                guard value.reviewer == reviewer, old?.sameAccount(value) != false,
-                      try registered(other)?.id != value.id else { throw Failure.invalid }
+                guard value.reviewer == reviewer, old?.sameAccount(value) != false else { throw Failure.invalid }
+                for other in Reviewer.allCases where other != reviewer {
+                    guard try registered(other)?.id != value.id else { throw Failure.invalid }
+                }
                 try db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", [reviewer.rawValue, try Reply(value).text])
             } else {
                 try db.execute("DELETE FROM settings WHERE key = ?", [reviewer.rawValue])

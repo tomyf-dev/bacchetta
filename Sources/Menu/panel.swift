@@ -41,7 +41,11 @@ struct Panel: View {
             } else if let entry = model.selected, let job = model.detail {
                 if let review = job.review {
                     heading(entry, job.status, job.unread)
-                    ReviewPanel(model: model, job: job, review: review).id(job.id)
+                    if review.isSearch {
+                        SearchPanel(model: model, job: job, review: review).id(job.id)
+                    } else {
+                        ReviewPanel(model: model, job: job, review: review).id(job.id)
+                    }
                 } else { conversation(entry, job) }
             } else {
                 AccountSummary(model: model)
@@ -51,7 +55,7 @@ struct Panel: View {
                 if rows.isEmpty {
                     ContentUnavailableView(model.filter == .all ? "依頼はまだありません" : "該当する依頼はありません",
                                            systemImage: "tray",
-                                           description: Text("Codex から Bacchetta にレビューを依頼してください。"))
+                                           description: Text("Codex から Bacchetta にレビューや X 検索を依頼してください。"))
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -77,7 +81,7 @@ struct Panel: View {
             }
             Divider()
             HStack {
-                Text("レビューは担当ごとに確認して送信").foregroundStyle(.secondary)
+                Text("依頼は担当ごとに確認して送信").foregroundStyle(.secondary)
                 Spacer()
                 Button("終了") { NSApplication.shared.terminate(nil) }
             }.font(.caption)
@@ -94,9 +98,16 @@ struct Panel: View {
             Text(Date(timeIntervalSince1970: entry.task.created), format: .dateTime.month().day().hour().minute().second())
             Spacer()
             HStack(spacing: 3) {
-                if status == .completed { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                if status == .held { Image(systemName: "pause.circle.fill").foregroundStyle(.orange) }
-                Text(entry.task.manual && status == .running ? "作業中・手動" : status.rawValue)
+                if status == .completed, let search = entry.task.searchStatus {
+                    let checked = search == .verified || search == .empty
+                    Image(systemName: checked ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .foregroundStyle(checked ? Color.green : Color.orange)
+                    Text(search.label)
+                } else {
+                    if status == .completed { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                    if status == .held { Image(systemName: "pause.circle.fill").foregroundStyle(.orange) }
+                    Text(entry.task.manual && status == .running ? "作業中・手動" : status.rawValue)
+                }
             }.fontWeight(.medium).fixedSize()
         }.font(.caption).monospacedDigit()
     }

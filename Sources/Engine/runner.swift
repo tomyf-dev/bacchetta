@@ -7,8 +7,14 @@ package final class Runner: @unchecked Sendable {
     private let store: Store
     private let claude: any ReviewClient
     private let antigravity: any ReviewClient
+    private let grok: any ReviewClient
+    private let lookup: @Sendable (XReference) throws -> XPost
     private func client(_ account: Registration) -> any ReviewClient {
-        account.reviewer == .claude ? claude : antigravity
+        switch account.reviewer {
+        case .claude: claude
+        case .agy: antigravity
+        case .grok: grok
+        }
     }
     private let lock = NSLock()
     private var channels = [UUID: Channel]()
@@ -20,10 +26,14 @@ package final class Runner: @unchecked Sendable {
         self.init(store: store, client: ClaudeCLI(home: store.home), changed: changed)
     }
 
-    init(store: Store, client: any ReviewClient, agy: (any ReviewClient)? = nil, changed: @escaping @Sendable () -> Void) {
+    init(store: Store, client: any ReviewClient, agy: (any ReviewClient)? = nil,
+         grok: (any ReviewClient)? = nil, lookup: @escaping @Sendable (XReference) throws -> XPost = { try $0.fetch() },
+         changed: @escaping @Sendable () -> Void) {
         self.store = store
         claude = client
         antigravity = agy ?? AntigravityCLI(home: store.home)
+        self.grok = grok ?? GrokCLI(home: store.home)
+        self.lookup = lookup
         self.changed = changed
     }
 
@@ -46,7 +56,7 @@ package final class Runner: @unchecked Sendable {
         return usage
     }
 
-    package func approve(_ snapshot: Job, message: String? = nil) throws {
+    package func approve(_ snapshot: Job, message: String? = nil, topUpOff: Bool = false) throws {
         guard let shown = snapshot.review else { throw Failure.invalid }
         let id = snapshot.id
         let token = shown.attempt ?? UUID()
@@ -58,6 +68,11 @@ package final class Runner: @unchecked Sendable {
                   shown.pending?.id == review.pending?.id, review.inFlight.count < 2,
                   review.sessionConfirmed || job.sessionID == nil else { throw Channel.mismatch }
             guard review.registration.sameAccount(account) else { throw Channel.mismatch }
+            if review.isSearch {
+                guard topUpOff, message == nil, first, review.inFlight.isEmpty, review.pending != nil else {
+                    throw Failure("前の検索の終了後に検索条件と自動チャージの設定を確認してください。")
+                }
+            }
             if let message {
                 guard shown.turns.last?.id == review.turns.last?.id, review.pending == nil, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       message.utf8.count <= 8192 else { throw Failure.invalid }
@@ -112,7 +127,7 @@ package final class Runner: @unchecked Sendable {
                 channel = active
             }
             guard let actual = channel.session, UUID(uuidString: actual) != nil,
-                  (channel.acp != nil) == (account.reviewer == .agy),
+                  channel.acp?.peer == (account.reviewer == .claude ? nil : account.reviewer),
                   actual == session || (channel.acp != nil && snapshot.sessionID == nil) else { throw Channel.mismatch }
             // Commit before writing. A crash here must never trigger an automatic resend.
             try store.update(id) { job, r, current in
@@ -132,12 +147,14 @@ package final class Runner: @unchecked Sendable {
             try channel.send(turn)
             changed()
             guard first else { return }
-            if let acp = channel.acp {
+            if let acp = channel.acp, account.reviewer == .grok {
+                try listenX(id, token, turn, channel, acp, session: actual)
+            } else if let acp = channel.acp {
                 try listenACP(id, token, channel, acp, session: actual)
             } else {
                 try listen(id, token, channel)
             }
-            channel.child.finish()
+            if account.reviewer != .grok { channel.child.finish() }
         } catch {
             // stop() already persisted the terminal state. Its cancelled
             // process must not initiate another write as it exits.
@@ -252,6 +269,45 @@ package final class Runner: @unchecked Sendable {
             review.reason = (review.reason ?? "") + "未送信の追記があります。内容を確認して再開してください。"
         }
         return true
+    }
+
+    private func listenX(_ id: String, _ token: UUID, _ turn: Turn, _ channel: Channel,
+                         _ acp: ACP, session: String) throws {
+        func current(_ job: Job, _ r: Review) throws -> Int {
+            guard job.sessionID == session, r.attempt == token, r.inFlight.count == 1,
+                  let index = r.inFlight.first, r.turns[index].id == turn.id else { throw Channel.mismatch }
+            return index
+        }
+        let answer = try acp.xAnswer(turn, session: session, account: channel.registration) {
+            try store.update(id) { job, r, _ in
+                let i = try current(job, r)
+                r.turns[i].delivery = .accepted
+            }
+            changed()
+        }
+        try store.update(id) { job, r, _ in
+            _ = try current(job, r)
+            job.status = .verifying
+        }
+        changed()
+        channel.child.finish()
+        let checked = answer.evidence.resolve(answer.body, query: answer.query) { reference in
+            guard try store.job(id).review?.attempt == token else { throw Channel.mismatch }
+            return try lookup(reference)
+        }
+        // Compare against the original text, not the redaction marker.
+        let posts = checked.posts.map { post in
+            let excerpt = channel.registration.redacted(post.excerpt, home: store.home, task: id)
+            return XPost(url: post.url, author: post.author, timestamp: post.timestamp, excerpt: excerpt)
+        }
+        let result = XResult(status: checked.status, posts: posts, detail: checked.detail)
+        try store.update(id) { job, r, _ in
+            let i = try current(job, r)
+            r.turns[i].search = result
+            try record(result.summary, at: i, job: &job, review: &r)
+            r.turns[i].delivery = .processed
+            guard complete(&job, &r) else { throw Channel.mismatch }
+        }
     }
 
     private func listenACP(_ id: String, _ token: UUID, _ channel: Channel, _ acp: ACP, session: String) throws {

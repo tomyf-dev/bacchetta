@@ -4,6 +4,7 @@ package enum Tool: String, Codable, CaseIterable, Sendable {
     case agents = "list_agents"
     case create = "create_task"
     case pair = "request_reviews"
+    case search = "search_x"
     case list = "list_tasks"
     case detail = "get_task"
     case append = "append_task"

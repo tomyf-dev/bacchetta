@@ -61,6 +61,7 @@ final class MenuModel {
     var settings = false
     var removing = false
     var cancelling = false
+    var confirmedSearch: UUID?
     var expanded = false
     var comparisons: [String: String] = [:]
     var binary = ""
@@ -125,6 +126,7 @@ final class MenuModel {
                 registrations[kind] = try store.account(kind)
                 reports[kind] = registrations[kind].flatMap { runner.report($0.id) }
             }
+            if let id = selected?.id { selected = entries.first { $0.id == id } }
             detail = try selected.map { try store.job($0.id) }
             problem = nil
         } catch { storageError() }
@@ -135,7 +137,8 @@ final class MenuModel {
         selected = entry
         comparisons = [:]
         cancelling = false
-        expanded = entry?.task.waiting == true
+        confirmedSearch = nil
+        expanded = entry?.task.waiting == true && entry?.task.agent != Reviewer.grok.title
         detail = nil
         refresh()
     }
@@ -146,7 +149,7 @@ final class MenuModel {
         login = registration?.login
         binary = login?.binary ?? ""
         root = registration?.root ?? ""
-        model = registration?.model ?? (kind == .claude ? .haiku : .neon)
+        model = registration?.model ?? (kind.models.first ?? .haiku)
         effort = registration?.effort ?? "medium"
         feedback = nil
         settings = true
@@ -165,6 +168,7 @@ final class MenuModel {
                     switch kind {
                     case .claude: try ClaudeCLI(home: store.home).identify(path)
                     case .agy: try AntigravityCLI(home: store.home).identify(path)
+                    case .grok: try GrokCLI(home: store.home).identify(path)
                     }
                 }.value
                 if binary == path && reviewer == kind && settings { login = found }
@@ -177,7 +181,7 @@ final class MenuModel {
         do {
             if remove {
                 guard !entries.contains(where: { $0.task.agent == reviewer.title && [.running, .checking, .verifying].contains($0.task.status) })
-                else { throw Failure("実行中のレビューを一時停止してください。") }
+                else { throw Failure("実行中のタスクを一時停止してください。") }
                 try store.configure(nil, for: reviewer)
                 self.login = nil
                 binary = ""
@@ -216,10 +220,10 @@ final class MenuModel {
         }
     }
 
-    func approve(_ job: Job, message: String? = nil) {
+    func approve(_ job: Job, message: String? = nil, topUpOff: Bool = false) {
         guard selected?.id == job.id else { return }
         do {
-            try runner.approve(job, message: message)
+            try runner.approve(job, message: message, topUpOff: topUpOff)
             if message != nil { drafts[job.id] = nil }
             feedback = nil
             refresh()
