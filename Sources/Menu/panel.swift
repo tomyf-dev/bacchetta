@@ -1,0 +1,123 @@
+import Engine
+import SwiftUI
+
+struct Panel: View {
+    @Bindable var model: MenuModel
+
+    enum Filter: String, CaseIterable {
+        case all = "すべて"
+        case active = "進行中"
+        case unread = "未読"
+    }
+
+    private var rows: [Entry] {
+        model.entries.filter {
+            switch model.filter {
+            case .all: true
+            case .active: $0.task.status != .completed
+            case .unread: $0.task.unread
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                if model.selected != nil {
+                    Button { model.select(nil) } label: { Label("一覧", systemImage: "chevron.left") }
+                } else {
+                    Label("Bacchetta", systemImage: "wand.and.stars").font(.headline)
+                }
+                Spacer()
+                Text("進行中 \(model.active)　未読 \(model.unread)").monospacedDigit()
+            }
+            if let problem = model.problem { Text(problem).foregroundStyle(.red) }
+            if let entry = model.selected, let job = model.detail {
+                conversation(entry, job)
+            } else {
+                Picker("絞り込み", selection: $model.filter) {
+                    ForEach(Filter.allCases, id: \.self) { Text($0.rawValue) }
+                }.labelsHidden().pickerStyle(.segmented)
+                if rows.isEmpty {
+                    ContentUnavailableView(model.filter == .all ? "依頼はまだありません" : "該当する依頼はありません",
+                                           systemImage: "tray",
+                                           description: Text("Codex から模擬担当に依頼すると、ここに表示されます。"))
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(rows) { entry in
+                                Button { model.select(entry) } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        heading(entry, entry.task.status, entry.task.unread)
+                                        Text(verbatim: entry.task.title).lineLimit(2).multilineTextAlignment(.leading)
+                                        if entry.task.notes > 0 {
+                                            Text("追記 \(entry.task.notes) 件").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }.padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            Divider()
+            HStack {
+                Text("模擬担当のみ・外部送信なし").foregroundStyle(.secondary)
+                Spacer()
+                Button("終了") { NSApplication.shared.terminate(nil) }
+            }.font(.caption)
+        }
+        .padding(16)
+        .frame(width: 388, height: 480)
+        .onAppear { model.refresh() }
+    }
+
+    private func heading(_ entry: Entry, _ status: Phase, _ unread: Bool) -> some View {
+        HStack {
+            if unread { Image(systemName: "circle.fill").foregroundStyle(.blue).accessibilityLabel("未読") }
+            Text("チャット \(entry.chat)").bold()
+            Text(Date(timeIntervalSince1970: entry.task.created), format: .dateTime.month().day().hour().minute().second())
+            Spacer()
+            Text(entry.task.manual && status == .running ? "作業中・手動" : status.rawValue)
+                .foregroundStyle(status == .completed ? Color.green : Color.accentColor)
+        }.font(.caption).monospacedDigit()
+    }
+
+    @ViewBuilder private func conversation(_ entry: Entry, _ job: Job) -> some View {
+        heading(entry, job.status, job.unread)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(job.messages.indices, id: \.self) { index in
+                    let state = job.status == .queued ? "送信待ち" : job.status == .running ? "受付済み" : "反映済み"
+                    message(index == 0 ? "依頼" : "追記 \(index) ・ \(state)", job.messages[index])
+                }
+                if let result = job.result { message("模擬担当からの結果", result) }
+            }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+        }
+        if let feedback = model.feedback { Text(feedback).foregroundStyle(.red) }
+        if job.status == .completed {
+            if job.unread { Button("既読にする") { model.perform(.read, for: job) } }
+        } else {
+            TextField("この会話に追記", text: Binding(
+                get: { model.drafts[job.id] ?? "" },
+                set: { model.drafts[job.id] = $0 }
+            ), axis: .vertical)
+                .lineLimit(1...4).textFieldStyle(.roundedBorder)
+            HStack {
+                if job.status == .running {
+                    Button("模擬完了") { model.perform(.finish, for: job) }
+                }
+                Spacer()
+                Button("追記する") { model.perform(.append, for: job) }
+                    .disabled((model.drafts[job.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private func message(_ label: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

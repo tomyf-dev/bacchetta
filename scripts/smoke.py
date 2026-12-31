@@ -1,0 +1,211 @@
+"""Offline integration checks for the packaged app, socket and stdio CLI."""
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+APP = Path(sys.argv[1] if len(sys.argv) > 1 else ".build/Bacchetta.app").resolve() / "Contents"
+SERVICE = [APP / "MacOS/BacchettaMenu", "--headless"]
+CLI = APP / "Helpers/bacchetta"
+
+
+def rpc(method, params, number=1):
+    return dict(jsonrpc="2.0", id=number, method=method, params=params)
+
+
+def call(env, thread, name, args, error=False):
+    params = dict(name=name, arguments=args)
+    if thread is not None:
+        params["_meta"] = {"threadId": thread}
+    inputs = [
+        rpc("initialize", {"protocolVersion": "2025-06-18", "_meta": {"threadId": "ignored"}}),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        rpc("tools/list", {}, 2),
+        rpc("tools/call", params, "test"),
+    ]
+    result = subprocess.run([CLI], env=env, capture_output=True, text=True, check=True,
+                            input="".join(json.dumps(row) + "\n" for row in inputs), timeout=8)
+    assert not result.stderr
+    init, tools, reply = map(json.loads, result.stdout.splitlines())
+    assert init["result"]["protocolVersion"] == "2025-06-18"
+    assert name in {t["name"] for t in tools["result"]["tools"]}
+    assert reply["id"] == "test" and reply["result"]["isError"] == error
+    text = reply["result"]["content"][0]["text"]
+    return text if error else json.loads(text)
+
+
+def shared_session(env, ta, tb):
+    # Each call has its own identity, even within one stdio process.
+    inputs = [
+        rpc("initialize", {"protocolVersion": "2025-06-18", "_meta": {"threadId": "A"}}),
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    ]
+    for n, meta in enumerate([{"threadId": "A"}, {"threadId": "B"}, {"sessionId": "A"}, {}], 2):
+        inputs.append(rpc("tools/call", {"name": "list_tasks", "_meta": meta}, n))
+    inputs.append(dict(jsonrpc="2.0", method="tools/call",
+                       params=dict(name="finish_mock", arguments=ta, _meta={"threadId": "A"})))
+    result = subprocess.run([CLI], env=env, capture_output=True, text=True, check=True,
+                            input="".join(json.dumps(row) + "\n" for row in inputs), timeout=8)
+    responses = list(map(json.loads, result.stdout.splitlines()))
+    assert [r["id"] for r in responses] == [1, 2, 3, 4, 5]
+    for response, expected in zip(responses[1:3], [ta, tb]):
+        items = json.loads(response["result"]["content"][0]["text"])["items"]
+        assert [item["id"] for item in items] == [expected["id"]]
+    assert all(row["result"]["isError"] for row in responses[3:])
+
+
+@contextlib.contextmanager
+def running(env):
+    endpoint = Path(env["BACCHETTA_HOME"]) / "app.sock"
+    proc = subprocess.Popen(SERVICE, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            assert proc.poll() is None, proc.stderr.read().decode()
+            if endpoint.is_socket():
+                with socket.socket(socket.AF_UNIX) as client:
+                    if client.connect_ex(str(endpoint)) == 0:
+                        break
+            time.sleep(.05)
+        else:
+            raise TimeoutError("app startup")
+        yield
+    finally:
+        proc.terminate()
+        out, err = proc.communicate(timeout=4)
+        assert not out and not err
+
+
+def rejected(env):
+    result = subprocess.run(SERVICE, capture_output=True, env=env, timeout=4)
+    assert result.returncode == 1 and result.stderr and not result.stdout
+
+
+def exercise(root):
+    home = root / "data"
+    env = dict(HOME=str(root), BACCHETTA_HOME=str(home), PATH="/usr/bin:/bin")
+    endpoint = home / "app.sock"
+    database = home / "history.sqlite"
+    create = dict(agent="mock", key="first", text="確認", seconds="0")
+
+    def invoke(*args, **kwargs):
+        return call(env, *args, **kwargs)
+
+    def wait_for(thread, task, status):
+        for _ in range(60):
+            job = invoke(thread, "get_task", task)
+            if job["status"] == status:
+                return job
+            time.sleep(.05)
+        raise TimeoutError(status)
+
+    invoke("A", "create_task", create, error=True)
+    assert not home.exists()
+    with running(env):
+        rejected(env)
+        for path, mode in [(home, 0o700), (endpoint, 0o600), (database, 0o600), (home / "app.lock", 0o600)]:
+            assert stat.S_IMODE(path.stat().st_mode) == mode and path.stat().st_uid == os.geteuid()
+        for bad in [None, 0, "", " "]:
+            invoke(bad, "create_task", create, error=True)
+        invoke("A", "create_task", dict(create, threadId="B"), error=True)
+        assert not invoke("ignored", "list_tasks", {})["items"]
+        with ThreadPoolExecutor() as pool:
+            first = pool.submit(invoke, "A", "create_task", create)
+            second = pool.submit(invoke, "B", "create_task", create)
+            replay = pool.submit(invoke, "A", "create_task", create)
+            a, b = first.result(), second.result()
+            assert a == replay.result()
+        ta, tb = dict(id=a["id"]), dict(id=b["id"])
+        assert ta != tb
+        session = wait_for("A", ta, "作業中")["sessionID"]
+        assert wait_for("B", tb, "作業中")["sessionID"] != session
+        shared_session(env, ta, tb)
+        note = dict(ta, key="extra", text="補足")
+        receipt = invoke("A", "append_task", note)
+        invoke("A", "append_task", dict(note, text="別内容"), error=True)
+        invoke("A", "create_task", dict(create, text="別内容"), error=True)
+        invoke("A", "append_task", dict(key="other", text="追加"), error=True)
+        for thread in ["B", "fork"]:
+            for name, args in [("get_task", ta), ("append_task", note), ("finish_mock", ta), ("mark_read", ta)]:
+                invoke(thread, name, args, error=True)
+        invoke("B", "finish_mock", tb)
+        assert invoke("B", "get_task", tb)["messages"] == ["確認"]
+        assert invoke("A", "get_task", ta)["status"] == "作業中"
+        timed = invoke("A", "create_task", dict(create, key="timer", seconds="1"))
+        timer = dict(id=timed["id"])
+        timed_session = wait_for("A", timer, "作業中")["sessionID"]
+
+    # With both app and MCP processes gone the timer expires. The new app recovers it.
+    time.sleep(1.1)
+    with running(env):
+        assert wait_for("A", timer, "完了")["sessionID"] == timed_session
+        assert invoke("A", "get_task", ta)["sessionID"] == session
+        invoke("A", "finish_mock", ta)
+        assert invoke("A", "get_task", ta)["messages"] == ["確認", "補足"]
+        invoke("A", "mark_read", ta)
+        assert not invoke("A", "get_task", ta)["unread"]
+        assert invoke("B", "get_task", tb)["unread"]
+        assert invoke("A", "append_task", note) == receipt
+        assert invoke("A", "create_task", create) == a
+        auto = invoke("B", "create_task", dict(create, key="auto", seconds="1"))
+        with contextlib.closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
+            for _ in range(60):
+                row = db.execute("SELECT state FROM tasks WHERE id = ?", [auto["id"]]).fetchone()
+                if json.loads(row[0])["status"] == "完了":
+                    break
+                time.sleep(.05)
+            else:
+                raise TimeoutError("automatic completion")
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert invoke("B", "get_task", dict(id=auto["id"]))["unread"]
+        endpoint.chmod(0o666)
+        invoke("A", "list_tasks", {}, error=True)
+        endpoint.chmod(0o600)
+
+    endpoint.unlink()
+    endpoint.write_text("keep")
+    rejected(env)
+    assert endpoint.read_text() == "keep"
+    endpoint.unlink()
+    endpoint.symlink_to(database)
+    rejected(env)
+    assert endpoint.is_symlink()
+    endpoint.unlink()
+    home.chmod(0o755)
+    rejected(env)
+    home.chmod(0o700)
+    database.chmod(0o644)
+    rejected(env)
+    database.chmod(0o600)
+
+    # Interrupt the connection after accepting a mutation. Count connections, never replay.
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(endpoint))
+        endpoint.chmod(0o600)
+        server.listen()
+        server.settimeout(5)
+        with ThreadPoolExecutor() as pool:
+            for name, args in [("create_task", create), ("append_task", note)]:
+                future = pool.submit(invoke, "A", name, args, True)
+                conn, _ = server.accept()
+                with conn:
+                    assert conn.recv(4096)
+                assert "成否不明" in future.result()
+                assert not select.select([server], [], [], .1)[0]
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Assertions required")
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+        exercise(Path(folder))
+    assert not Path(folder).exists()
+    print("OK: stdio, socket, permissions, isolation, replay, restart, no automatic retries")
