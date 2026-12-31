@@ -16,10 +16,14 @@ extension Tool {
             fields = [:]
             required = []
         case .create:
-            description = "指定担当に依頼し即時にIDを返す。claude は設計案のみでも可。送信はメニューで利用者が承認。mock はローカル模擬専用。"
-            fields = ["agent": "claude（登録済みの Claude Code）または mock", "key": key, "text": text,
+            description = "指定担当に依頼し即時にIDを返す。claude・agy は設計案のみでも可。両方に同じ依頼をする場合は request_reviews を使う。送信はメニューで利用者が承認。mock はローカル模擬専用。"
+            fields = ["agent": "claude（登録済みの Claude Code）、agy（登録済みの Antigravity）または mock", "key": key, "text": text,
                       "files": files, "diff": diff, "seconds": "mock 限定。作業秒数を文字列で指定。既定30、1〜3600、0は明示的な完了まで待機。"]
             required = ["agent", "key", "text"]
+        case .pair:
+            description = "Claude Code と Antigravity の両方に同じ設計案・指定資料・差分を依頼。資料を一度だけ取得し担当別のIDを即時に返す。メニューで個別に承認。各IDで結果と保留理由を確認し、回答は担当別に扱う。"
+            fields = ["key": key, "text": text, "files": files, "diff": diff]
+            required = ["key", "text"]
         case .list:
             description = "このチャットの依頼、進捗、未読を新しい順に返す。next があれば続きあり。"
             fields = ["before": "前ページの next の値"]
@@ -29,7 +33,7 @@ extension Tool {
             fields = ["id": id]
             required = ["id"]
         case .append:
-            description = "指定した会話だけに追記・質問回答。Claude Code は毎回メニューで承認。mock は完了前のみ。送信待ち・受付と、完了時の回答への反映は別。"
+            description = "指定した会話だけに追記・質問回答。レビューは担当ごとに毎回メニューで承認。mock は完了前のみ。送信待ち・受付と、完了時の回答への反映は別。"
             fields = ["id": id, "key": key, "text": text, "files": files, "diff": diff]
             required = ["id", "key", "text"]
         case .read:
@@ -42,7 +46,7 @@ extension Tool {
             required = ["id"]
         }
         var properties = fields.mapValues { ["type": "string", "description": $0] as [String: Any] }
-        if self == .create { properties["agent"]?["enum"] = ["mock", "claude"] }
+        if self == .create { properties["agent"]?["enum"] = ["mock", "claude", "agy"] }
         let schema: [String: Any] = [
             "type": "object", "properties": properties, "required": required, "additionalProperties": false,
         ]

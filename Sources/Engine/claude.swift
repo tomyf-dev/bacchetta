@@ -65,7 +65,7 @@ package struct ClaudeCLI: ReviewClient {
     }
 
     package func usage(_ registration: Registration) throws -> Usage {
-        guard try identify(registration.login.binary) == registration.login else { throw Self.changed }
+        guard registration.reviewer == .claude, try identify(registration.login.binary) == registration.login else { throw Self.changed }
         let child = try Child(registration.login.binary, Self.arguments(Review(registration), session: nil, resume: false),
                               at: home, environment: Self.environment)
         defer { child.stop() }
@@ -92,7 +92,7 @@ package struct ClaudeCLI: ReviewClient {
     }
 
     func connect(_ review: Review, id: String, session: String, resume: Bool) throws -> Channel {
-        guard UUID(uuidString: id) != nil, UUID(uuidString: session) != nil,
+        guard review.registration.reviewer == .claude, UUID(uuidString: id) != nil, UUID(uuidString: session) != nil,
               review.sessionConfirmed == resume else { throw Channel.mismatch }
         let path = home + "/review-" + id
         if !resume {
@@ -166,9 +166,13 @@ final class Channel: Sendable {
     let child: Child
     let session: String?
     let registration: Registration
+    let acp: ACP?
+    let instruction: String
     static let mismatch = Failure("元の会話または実行条件を照合できません。別の会話には送信しません。")
 
-    init(child: Child, session: String?, registration: Registration) {
+    init(child: Child, session: String?, registration: Registration, acp: ACP? = nil, instruction: String = "") {
+        self.acp = acp
+        self.instruction = instruction
         self.child = child
         self.session = session
         self.registration = registration
@@ -233,6 +237,11 @@ final class Channel: Sendable {
     }
 
     func send(_ turn: Turn) throws {
+        if let acp {
+            guard let session else { throw Self.mismatch }
+            try acp.send(turn, session: session, instruction: instruction)
+            return
+        }
         try child.send(["type": "user", "uuid": turn.id.uuidString.lowercased(), "session_id": session ?? "",
                         "parent_tool_use_id": NSNull(), "message": ["role": "user", "content": turn.prompt]])
     }

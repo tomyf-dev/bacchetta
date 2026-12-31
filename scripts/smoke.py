@@ -205,6 +205,47 @@ def exercise(root):
             assert "local-only fixture" in state and "replacement" not in state
             assert "sessionID" not in json.loads(state)
 
+    pair = dict(key="same-key", text="確認範囲を分けて指摘", files="notes.md")
+    with running(env):
+        invoke("pair", "request_reviews", pair, error=True)
+        assert not invoke("pair", "list_tasks", {})["items"]
+    google = dict(account, id=str(uuid.uuid4()), model="gemini-4-neon", effort="high",
+                  login=dict(binary="/test/agy", email="a@example.invalid", organization="g1-pro-tier", plan="Google AI Pro"))
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO settings VALUES ('agy', ?)", (json.dumps(google),))
+    with running(env):
+        agents = invoke("pair", "list_agents", {})["agents"]
+        assert [a["agent"] for a in agents] == ["claude", "agy"]
+        assert "example.invalid" not in str(agents) and str(project) not in str(agents)
+        invoke(None, "request_reviews", pair, error=True)
+        invoke("pair", "request_reviews", dict(pair, approved="true"), error=True)
+        with ThreadPoolExecutor() as pool:
+            requests = [pool.submit(invoke, "pair", "request_reviews", pair) for _ in range(4)]
+            receipt = requests[0].result()
+            assert all(f.result() == receipt for f in requests)
+        assert len(invoke("pair", "list_tasks", {})["items"]) == 2
+        c, g = receipt["tasks"]
+        assert [c["agent"], g["agent"]] == ["claude", "agy"] and c["id"] != g["id"]
+        (project / "notes.md").write_text("post-request change")
+        for entry in [c, g]:
+            target = dict(id=entry["id"])
+            invoke("other", "get_task", target, error=True)
+            invoke("fork", "append_task", dict(target, text="no", key="extra"), error=True)
+            invoke("pair", "finish_mock", target, error=True)
+        invoke("pair", "append_task", dict(id=c["id"], key="extra", text="旧形式のみ"))
+        invoke("pair", "append_task", dict(id=g["id"], key="extra", text="旧形式のみ"), error=True)
+    with running(env):
+        assert invoke("pair", "request_reviews", pair) == receipt
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            for task, peer, count in [(c, g, 2), (g, c, 1)]:
+                detail = invoke("pair", "get_task", dict(id=task["id"]))
+                assert detail["task"]["peerID"] == peer["id"] and len(detail["history"]) == count
+                assert "replacement" not in str(detail) and "example.invalid" not in str(detail)
+                row, = db.execute("SELECT state FROM tasks WHERE id=?", (task["id"],)).fetchone()
+                assert "sessionID" not in json.loads(row) and "post-request change" not in row
+                assert json.loads(row)["review"]["turns"][0]["materials"][0]["content"] == "replacement"
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
     endpoint.unlink()
     endpoint.write_text("keep")
     rejected(env)
@@ -228,7 +269,7 @@ def exercise(root):
         server.listen()
         server.settimeout(5)
         with ThreadPoolExecutor() as pool:
-            for name, args in [("create_task", create), ("append_task", note)]:
+            for name, args in [("create_task", create), ("append_task", note), ("request_reviews", pair)]:
                 future = pool.submit(invoke, "A", name, args, True)
                 conn, _ = server.accept()
                 with conn:
@@ -243,4 +284,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
         exercise(Path(folder))
     assert not Path(folder).exists()
-    print("OK: stdio, socket, permissions, isolation, replay, restart, no automatic retries")
+    print("OK: stdio, socket, permissions, isolation, paired reviews, replay, restart, no automatic retries")

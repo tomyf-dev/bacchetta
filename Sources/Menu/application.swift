@@ -49,9 +49,14 @@ final class MenuModel {
     @ObservationIgnored lazy var runner = Runner(store: store) { [weak self] in
         Task { @MainActor [weak self] in self?.refresh() }
     }
-    var registration: Registration?
-    var usage: Usage?
-    var usageFailure: String?
+    var reviewer = Reviewer.claude
+    var registrations = [Reviewer: Registration]()
+    var reports = [Reviewer: Usage]()
+    var usageFailures = [Reviewer: String]()
+    var checking = Set<Reviewer>()
+    var showingLimits: Reviewer?
+    var registration: Registration? { registrations[reviewer] }
+    var usage: Usage? { reports[reviewer] }
     var working = false
     var settings = false
     var removing = false
@@ -116,8 +121,10 @@ final class MenuModel {
     func refresh() {
         do {
             entries = try store.entries()
-            registration = try store.account()
-            usage = registration.flatMap { runner.report($0.id) }
+            for kind in Reviewer.allCases {
+                registrations[kind] = try store.account(kind)
+                reports[kind] = registrations[kind].flatMap { runner.report($0.id) }
+            }
             detail = try selected.map { try store.job($0.id) }
             problem = nil
         } catch { storageError() }
@@ -133,12 +140,13 @@ final class MenuModel {
         refresh()
     }
 
-    func openSettings() {
+    func openSettings(_ kind: Reviewer) {
+        reviewer = kind
         removing = false
         login = registration?.login
         binary = login?.binary ?? ""
         root = registration?.root ?? ""
-        model = registration?.model ?? .haiku
+        model = registration?.model ?? (kind == .claude ? .haiku : .neon)
         effort = registration?.effort ?? "medium"
         feedback = nil
         settings = true
@@ -146,6 +154,7 @@ final class MenuModel {
 
     func inspect() {
         let path = binary
+        let kind = reviewer
         login = nil
         working = true
         feedback = nil
@@ -153,9 +162,12 @@ final class MenuModel {
             defer { working = false }
             do {
                 let found = try await Task.detached { [store] in
-                    try ClaudeCLI(home: store.home).identify(path)
+                    switch kind {
+                    case .claude: try ClaudeCLI(home: store.home).identify(path)
+                    case .agy: try AntigravityCLI(home: store.home).identify(path)
+                    }
                 }.value
-                if binary == path { login = found }
+                if binary == path && reviewer == kind && settings { login = found }
             } catch { feedback = (error as? Failure ?? .storage).message }
         }
     }
@@ -164,9 +176,9 @@ final class MenuModel {
         guard let login, !working else { return }
         do {
             if remove {
-                guard !entries.contains(where: { $0.task.agent == "Claude Code" && [.running, .checking].contains($0.task.status) })
+                guard !entries.contains(where: { $0.task.agent == reviewer.title && [.running, .checking, .verifying].contains($0.task.status) })
                 else { throw Failure("実行中のレビューを一時停止してください。") }
-                try store.configure(nil)
+                try store.configure(nil, for: reviewer)
                 self.login = nil
                 binary = ""
                 root = ""
@@ -175,25 +187,32 @@ final class MenuModel {
                 value.root = root.isEmpty ? nil : root
                 value.model = model
                 value.effort = effort
-                try store.configure(value)
+                try store.configure(value, for: reviewer)
             }
             settings = false
             feedback = nil
-            usageFailure = nil
+            usageFailures[reviewer] = nil
             refresh()
-            if !remove { checkUsage() }
+            if !remove {
+                showingLimits = reviewer
+                checkUsage(reviewer)
+            }
         } catch { feedback = (error as? Failure ?? .storage).message }
     }
 
-    func checkUsage() {
-        guard let registration, !working else { return }
-        working = true
-        usageFailure = nil
+    func checkUsage(_ kind: Reviewer) {
+        guard let account = registrations[kind], checking.insert(kind).inserted else { return }
+        usageFailures[kind] = nil
         Task {
-            defer { working = false }
+            defer { checking.remove(kind) }
             do {
-                usage = try await Task.detached { [runner] in try runner.refresh(registration) }.value
-            } catch { usageFailure = (error as? Failure ?? .storage).message }
+                let result = try await Task.detached { [runner] in try runner.refresh(account) }.value
+                if registrations[kind] == account { reports[kind] = result }
+            } catch {
+                guard registrations[kind] == account else { return }
+                usageFailures[kind] = (error as? Failure ?? .storage).message
+                reports[kind] = nil
+            }
         }
     }
 

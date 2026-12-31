@@ -1,6 +1,13 @@
 import Bridge
 import Foundation
 
+package enum Reviewer: String, CaseIterable, Codable, Sendable {
+    case claude, agy
+
+    package var title: String { self == .claude ? "Claude Code" : "Antigravity" }
+    package var models: [Model] { Model.allCases.filter { $0.reviewer == self } }
+}
+
 package enum Model: String, CaseIterable, Codable, Sendable {
     case haiku = "claude-haiku-5-5"
     case opus56 = "claude-opus-5-6"
@@ -8,8 +15,24 @@ package enum Model: String, CaseIterable, Codable, Sendable {
     case sonnet = "claude-sonnet-5"
     case legacy = "claude-haiku-4-5-20251001"
 
+    case neon = "gemini-4-neon"
+    case carbon = "gemini-4-carbon"
+    case helium = "gemini-helium"
+    case hydrogen = "gemini-4-hydrogen"
+
+    package var reviewer: Reviewer {
+        switch self {
+        case .neon, .carbon, .helium, .hydrogen: .agy
+        case .haiku, .opus56, .sonnet56, .sonnet, .legacy: .claude
+        }
+    }
+
     package var title: String {
         switch self {
+        case .neon: "Gemini Neon"
+        case .carbon: "Gemini Carbon"
+        case .helium: "Gemini Helium"
+        case .hydrogen: "Gemini Hydrogen"
         case .haiku: "Haiku 5.5"
         case .opus56: "Opus 5.6"
         case .sonnet56: "Sonnet 5.6"
@@ -17,7 +40,14 @@ package enum Model: String, CaseIterable, Codable, Sendable {
         case .legacy: "Haiku 4.5"
         }
     }
-    package var efforts: [String] { self == .legacy ? [] : ["low", "medium", "high", "xhigh", "max"] }
+    package var efforts: [String] {
+        switch self {
+        case .legacy: []
+        case .carbon: ["low", "medium", "high"]
+        case .neon, .helium, .hydrogen: ["low", "medium", "high", "xhigh"]
+        default: ["low", "medium", "high", "xhigh", "max"]
+        }
+    }
 }
 
 package struct Login: Codable, Equatable, Sendable {
@@ -25,7 +55,9 @@ package struct Login: Codable, Equatable, Sendable {
     package let email: String
     package let organization: String
     package let plan: String
-    package var label: String { "\(email) · \(plan) · \(organization.prefix(8))" }
+    package var label: String {
+        organization.hasPrefix("g1-") ? "\(email) · \(plan)" : "\(email) · \(plan) · \(organization.prefix(8))"
+    }
 }
 
 package struct Registration: Codable, Equatable, Sendable {
@@ -34,6 +66,7 @@ package struct Registration: Codable, Equatable, Sendable {
     package var model: Model
     package var effort: String
     package var root: String?
+    package var reviewer: Reviewer { model.reviewer }
     package var choice: String { model.title + " · " + (effort.isEmpty ? "エフォート非対応" : effort) }
 
     package init(login: Login, model: Model, effort: String, root: String?) {
@@ -69,7 +102,7 @@ package struct Registration: Codable, Equatable, Sendable {
     }
 
     func sameAccount(_ other: Registration?) -> Bool {
-        id == other?.id && login == other?.login
+        reviewer == other?.reviewer && id == other?.id && login == other?.login
     }
 }
 
@@ -77,6 +110,7 @@ package enum Delivery: String, Codable, Sendable {
     case pending = "送信待ち"
     case sent = "送信済み・受付未確認"
     case accepted = "受付済み"
+    case combined = "後続の回答に統合・反映未確認"
     case answered = "回答あり・反映未確認"
     case reflected = "反映済み（担当申告）"
     case unknown = "成否不明・再送なし"
@@ -99,6 +133,7 @@ package struct Turn: Codable, Identifiable, Sendable {
 package struct Review: Codable, Sendable {
     package let registration: Registration
     package let instruction: String
+    package var peerID: String?
     package var turns: [Turn] = []
     package var reason: String?
     var attempt: UUID?

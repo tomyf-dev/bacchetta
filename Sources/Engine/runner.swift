@@ -5,7 +5,11 @@ import Foundation
 // Both are checked again after each blocking preflight. No generation survives restart.
 package final class Runner: @unchecked Sendable {
     private let store: Store
-    private let client: any ReviewClient
+    private let claude: any ReviewClient
+    private let antigravity: any ReviewClient
+    private func client(_ account: Registration) -> any ReviewClient {
+        account.reviewer == .claude ? claude : antigravity
+    }
     private let lock = NSLock()
     private var channels = [UUID: Channel]()
     private var reports = [UUID: Usage]()
@@ -16,9 +20,10 @@ package final class Runner: @unchecked Sendable {
         self.init(store: store, client: ClaudeCLI(home: store.home), changed: changed)
     }
 
-    init(store: Store, client: any ReviewClient, changed: @escaping @Sendable () -> Void) {
+    init(store: Store, client: any ReviewClient, agy: (any ReviewClient)? = nil, changed: @escaping @Sendable () -> Void) {
         self.store = store
-        self.client = client
+        claude = client
+        antigravity = agy ?? AntigravityCLI(home: store.home)
         self.changed = changed
     }
 
@@ -28,10 +33,11 @@ package final class Runner: @unchecked Sendable {
     package func refresh(_ registration: Registration) throws -> Usage {
         let usage: Usage
         do {
-            usage = try client.usage(registration)
+            usage = try client(registration).usage(registration)
             store.recordAvailability(registration, usage)
         } catch {
             store.recordAvailability(registration, nil)
+            lock.withLock { reports[registration.id] = nil }
             throw error
         }
         lock.withLock {
@@ -46,12 +52,12 @@ package final class Runner: @unchecked Sendable {
         let token = shown.attempt ?? UUID()
         let first = !shown.active
         let turn = try store.update(id) { job, review, account -> Turn in
-            guard job.status != .cancelled, !review.busy, shown.attempt == review.attempt,
+            guard ![.cancelled, .checking, .verifying].contains(job.status), !review.busy, shown.attempt == review.attempt,
                   shown.registration == review.registration, shown.instruction == review.instruction,
                   shown.pending?.prompt == review.pending?.prompt,
                   shown.pending?.id == review.pending?.id, review.inFlight.count < 2,
                   review.sessionConfirmed || job.sessionID == nil else { throw Channel.mismatch }
-            guard review.registration.sameAccount(account) else { throw ClaudeCLI.changed }
+            guard review.registration.sameAccount(account) else { throw Channel.mismatch }
             if let message {
                 guard shown.turns.last?.id == review.turns.last?.id, review.pending == nil, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       message.utf8.count <= 8192 else { throw Failure.invalid }
@@ -99,12 +105,15 @@ package final class Runner: @unchecked Sendable {
             let session = snapshot.sessionID ?? UUID().uuidString.lowercased()
             let channel: Channel
             if first {
-                channel = try client.connect(review, id: id, session: session, resume: snapshot.sessionID != nil)
+                channel = try client(account).connect(review, id: id, session: session, resume: snapshot.sessionID != nil)
                 lock.withLock { channels[token] = channel }
             } else {
                 guard let active = lock.withLock({ channels[token] }), active.session == session else { return }
                 channel = active
             }
+            guard let actual = channel.session, UUID(uuidString: actual) != nil,
+                  (channel.acp != nil) == (account.reviewer == .agy),
+                  actual == session || (channel.acp != nil && snapshot.sessionID == nil) else { throw Channel.mismatch }
             // Commit before writing. A crash here must never trigger an automatic resend.
             try store.update(id) { job, r, current in
                 guard r.attempt == token, r.checking == turn.id, r.pending?.id == turn.id,
@@ -112,8 +121,9 @@ package final class Runner: @unchecked Sendable {
                       r.turns[index].prompt.utf8.elementsEqual(turn.prompt.utf8),
                       r.registration == account, account.sameAccount(current),
                       job.sessionID == snapshot.sessionID, channel.registration == account,
-                      channel.session == session else { throw Channel.mismatch }
-                job.sessionID = session
+                      first || job.status == .running else { throw Channel.mismatch }
+                job.sessionID = actual
+                if channel.acp != nil { r.sessionConfirmed = true }
                 job.status = .running
                 r.checking = nil
                 r.turns[index].delivery = .sent
@@ -122,17 +132,29 @@ package final class Runner: @unchecked Sendable {
             try channel.send(turn)
             changed()
             guard first else { return }
-            try listen(id, token, channel)
+            if let acp = channel.acp {
+                try listenACP(id, token, channel, acp, session: actual)
+            } else {
+                try listen(id, token, channel)
+            }
             channel.child.finish()
         } catch {
+            // stop() already persisted the terminal state. Its cancelled
+            // process must not initiate another write as it exits.
+            if let latest = try? store.job(id), latest.review?.attempt != token {
+                close(token)
+                return
+            }
             let message = (error as? Failure)?.message ?? "CLI の応答を確認できません。"
             let keep = (try? store.update(id) { job, review, _ -> Bool in
                 guard review.attempt == token else { return false }
                 job.unread = true
                 let reason = review.registration.redacted(message, home: store.home, task: id)
-                if !first && !committed && review.checking == turn.id {
-                    review.reason = "追記は未送信です。" + reason
-                    review.checking = nil
+                if !first && !committed {
+                    if review.checking == turn.id {
+                        review.reason = "追記は未送信です。" + reason
+                        review.checking = nil
+                    }
                     return true
                 }
                 review.interrupt((committed ? "送信後に中断しました。" : "未送信です。") + reason)
@@ -191,26 +213,11 @@ package final class Runner: @unchecked Sendable {
                     else { throw Channel.mismatch }
                 }
                 guard assistantModelConfirmed else { throw Channel.mismatch }
-                let answer = channel.registration.redacted(raw, home: store.home, task: id)
-                try Material.validateText(answer)
                 let done = try store.update(id) { job, r, _ -> Bool in
-                    guard r.attempt == token, let i = r.inFlight.first, r.turns[i].delivery == .accepted,
-                          r.turns.reduce(0, { $0 + ($1.answer?.utf8.count ?? 0) }) + answer.utf8.count <= 262_144
+                    guard r.attempt == token, let i = r.inFlight.first, r.turns[i].delivery == .accepted
                     else { throw Channel.mismatch }
-                    r.turns[i].answer = answer
-                    let marker = "反映：#\(r.turns[i].number)"
-                    r.turns[i].delivery = answer.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(marker)
-                        ? .reflected : .answered
-                    job.unread = true
-                    job.result = answer
-                    guard r.inFlight.isEmpty else { return false }
-                    r.attempt = nil
-                    r.checking = nil
-                    job.status = answer.hasPrefix("質問：") ? .question : .completed
-                    if r.pending != nil {
-                        r.reason = (r.reason ?? "") + "未送信の追記があります。内容を確認して再開してください。"
-                    }
-                    return true
+                    try record(raw, at: i, job: &job, review: &r)
+                    return complete(&job, &r)
                 }
                 changed()
                 if done { return }
@@ -219,6 +226,87 @@ package final class Runner: @unchecked Sendable {
                 deadline = .now + .seconds(600)
             default: continue // Partial output and lifecycle notifications never finalize a turn.
             }
+        }
+    }
+
+    private func record(_ raw: String, at index: Int, job: inout Job, review: inout Review) throws {
+        let answer = review.registration.redacted(raw, home: store.home, task: job.id)
+        try Material.validateText(answer)
+        guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, answer.utf8.count <= 65_536,
+              review.turns.reduce(0, { $0 + ($1.answer?.utf8.count ?? 0) }) + answer.utf8.count <= 262_144
+        else { throw Channel.mismatch }
+        review.turns[index].answer = answer
+        let marker = "反映：#\(review.turns[index].number)"
+        review.turns[index].delivery = answer.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(marker)
+            ? .reflected : .answered
+        job.unread = true
+        job.result = answer
+    }
+
+    private func complete(_ job: inout Job, _ review: inout Review) -> Bool {
+        guard review.inFlight.isEmpty else { return false }
+        review.attempt = nil
+        review.checking = nil
+        job.status = job.result?.hasPrefix("質問：") == true ? .question : .completed
+        if review.pending != nil {
+            review.reason = (review.reason ?? "") + "未送信の追記があります。内容を確認して再開してください。"
+        }
+        return true
+    }
+
+    private func listenACP(_ id: String, _ token: UUID, _ channel: Channel, _ acp: ACP, session: String) throws {
+        var deadline = ContinuousClock.now + .seconds(600)
+        var body = ""
+        var ready: Review?
+        while ready == nil || body.isEmpty {
+            let event = try channel.child.event(until: deadline)
+            if let update = try acp.notification(event, session: session) {
+                switch update["sessionUpdate"] as? String {
+                case "agent_message_chunk":
+                    let text = try ACP.text(update)
+                    guard body.utf8.count + text.utf8.count <= 131_072 else { throw ACP.unconfirmed }
+                    body += text
+                case "config_option_update":
+                    guard let options = update["configOptions"] as? [Object] else { throw ACP.unavailable }
+                    try ACP.verifyOptions(options, channel.registration)
+                default: break
+                }
+                continue
+            }
+            guard let number = event["id"] as? Int, (101...132).contains(number),
+                  let result = event["result"] as? Object, event["error"] == nil,
+                  result["stopReason"] as? String == "end_turn" else { throw ACP.unconfirmed }
+            ready = try store.update(id) { job, r, _ -> Review? in
+                guard r.attempt == token, job.sessionID == session,
+                      let i = r.inFlight.first(where: { r.turns[$0].number == number - 100 }),
+                      r.turns[i].delivery == .sent else { throw Channel.mismatch }
+                r.turns[i].delivery = .accepted
+                guard r.inFlight.allSatisfy({ r.turns[$0].delivery == .accepted }) else { return nil }
+                // Close the approval window before reloading the transcript.
+                // A racing, not-yet-sent follow-up stays pending for the user.
+                job.status = .verifying
+                r.checking = nil
+                return r
+            }
+            changed()
+            if ready != nil { deadline = .now + .seconds(20) }
+        }
+        guard let ready else { throw ACP.unconfirmed }
+        let answers = try acp.answers(ready, session: session, body: body)
+        try store.update(id) { job, review, _ in
+            guard review.attempt == token, job.sessionID == session, review.inFlight == ready.inFlight
+            else { throw Channel.mismatch }
+            for index in review.inFlight {
+                guard let text = answers[review.turns[index].number] else { throw ACP.unconfirmed }
+                if text.isEmpty {
+                    // One answer for several prompts. Do not duplicate the text
+                    // or assert which instructions changed the final answer.
+                    review.turns[index].delivery = .combined
+                } else {
+                    try record(text, at: index, job: &job, review: &review)
+                }
+            }
+            guard complete(&job, &review) else { throw ACP.unconfirmed }
         }
     }
 }

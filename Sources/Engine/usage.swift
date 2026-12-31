@@ -21,8 +21,10 @@ package struct Usage: Sendable {
     package let checked = Date()
     package var limits: [Limit]
     package let extraDisabled: Bool
+    let reviewer: Reviewer
 
     init(report: Object) throws {
+        reviewer = .claude
         guard let rate = report["rate_limits"] as? Object, let rows = rate["limits"] as? [Object] else {
             throw Failure("利用枠を取得できません。通常枠と追加利用の状態を確認してから再開してください。")
         }
@@ -47,7 +49,59 @@ package struct Usage: Sendable {
         }
     }
 
+    // agy reports fractions remaining, whereas Claude reports percentages consumed.
+    // Never promote spare capacity in the third-party pool to a Gemini allowance.
+    init(antigravity report: Object, creditsDisabled: Bool) throws {
+        reviewer = .agy
+        extraDisabled = creditsDisabled
+        let missing = Failure("Antigravity の通常枠を確認できません。ログインと利用枠を確認してください。")
+        guard report["status"] as? String == "SUCCESS", report["num_turns"] as? Int == 0,
+              let command = report["command"] as? Object, command["name"] as? String == "usage",
+              let data = command["data"] as? Object, let groups = data["groups"] as? [Object] else { throw missing }
+        var seen = Set<String>()
+        var parsed = [Limit]()
+        let date = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for group in groups {
+            guard let buckets = group["buckets"] as? [Object] else { throw missing }
+            for bucket in buckets {
+                guard let id = bucket["id"] as? String, let window = bucket["window"] as? String,
+                      seen.insert(id).inserted else { throw missing }
+                let pool: String
+                if id == "gemini-" + window { pool = "Gemini" }
+                else if id == "3p-" + window { pool = "Claude / GPT" }
+                else { continue }
+                let label = ["weekly": "週", "5h": "5時間"][window]
+                guard let label else { throw missing }
+                var percent: Double?
+                if let raw = bucket["remaining_fraction"], !(raw is NSNull) {
+                    guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                          (0...1).contains(value.doubleValue) else { throw missing }
+                    percent = value.doubleValue * 100
+                }
+                let reset = (bucket["reset_time"] as? String).flatMap { date.date(from: $0) ?? fractional.date(from: $0) }
+                parsed.append(Limit(kind: id, model: pool, title: pool + " · " + label,
+                                    remaining: percent, reset: reset, severity: nil))
+            }
+        }
+        guard parsed.contains(where: { $0.model == "Gemini" }) else { throw missing }
+        limits = parsed
+    }
+
     func requireNormal(_ model: Model) throws {
+        guard reviewer == model.reviewer else { throw Failure.invalid }
+        if reviewer == .agy {
+            guard extraDisabled else { throw Failure("Google の追加クレジットが無効と確認できないため保留しました。") }
+            let applicable = limits.filter { $0.model == "Gemini" }
+            if let exhausted = applicable.first(where: { $0.remaining == 0 }) {
+                throw Failure("\(exhausted.title) の残量がありません。回復後に再開してください。")
+            }
+            guard applicable.contains(where: { ($0.remaining ?? 0) > 0 }) else {
+                throw Failure("Gemini の通常枠の利用可否を確認できません。")
+            }
+            return
+        }
         guard extraDisabled else { throw Failure("追加利用が無効と確認できないため保留しました。") }
         for limit in limits {
             // Ignore only scopes known to belong to a different model.

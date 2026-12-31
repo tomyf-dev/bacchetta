@@ -8,11 +8,24 @@ struct ReviewPanel: View {
 
     var body: some View {
         let account = review.registration
+        let registration = model.registrations[account.reviewer]
+        if let other = model.entries.first(where: { $0.id == review.peerID && $0.task.peerID == job.id }) {
+            Button { model.select(other) } label: {
+                HStack {
+                    Label("同時に依頼した \(other.task.agent)", systemImage: "rectangle.2.swap")
+                    Spacer()
+                    Text(other.task.status.rawValue)
+                    Image(systemName: "chevron.right")
+                }.font(.caption)
+            }.buttonStyle(.borderless)
+        }
         VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: account.login.label).bold()
             Text(account.choice + " · 資料のみ · 編集・実行・外部ツールなし")
             if let root = account.root { Text(verbatim: root).foregroundStyle(.secondary) }
-            Text("Claude Code がログインメールや専用作業フォルダのパスを依頼に加える場合があります。")
+            Text(account.reviewer == .claude
+                 ? "Claude Code がログインメールや専用作業フォルダのパスを依頼に加える場合があります。"
+                 : "Google に送信します。agy が会話履歴を保存し、独自のコンテキストを加える場合があります。")
                 .fixedSize(horizontal: false, vertical: true)
         }.font(.caption).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
         ScrollView {
@@ -33,14 +46,14 @@ struct ReviewPanel: View {
                             if let root = account.root {
                                 ForEach(turn.materials.indices, id: \.self) { i in
                                     Comparison(model: model, key: "\(turn.id)-\(i)", material: turn.materials[i], root: root, home: model.store.home,
-                                               enabled: model.registration?.root == root && model.registration?.id == account.id)
+                                               enabled: registration?.root == root && registration?.id == account.id)
                                 }
                             }
                         }
                     }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
                     if let answer = turn.answer {
-                        Label("Claude Code · 静的レビュー", systemImage: "text.bubble").font(.headline)
+                        Label(account.reviewer.title + " · 静的レビュー", systemImage: "text.bubble").font(.headline)
                         Text(verbatim: answer).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -49,8 +62,10 @@ struct ReviewPanel: View {
         if let reason = review.reason { Text(verbatim: reason).font(.callout).foregroundStyle(.orange) }
         if let feedback = model.feedback { Text(verbatim: feedback).foregroundStyle(.red) }
         if job.status != .cancelled {
-            if account.id != model.registration?.id {
+            if account.id != registration?.id {
                 Text("登録が解除されたため送信できません。").foregroundStyle(.orange)
+            } else if job.status == .verifying {
+                ProgressView("回答と履歴を照合中").controlSize(.small)
             } else if review.busy {
                 ProgressView("ログイン・利用枠・実行条件を確認中").controlSize(.small)
             } else if let pending = review.pending {

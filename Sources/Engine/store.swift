@@ -12,6 +12,15 @@ private struct Receipt: Encodable {
     let receipt: String
 }
 
+private struct PairReceipt: Encodable {
+    struct Task: Encodable {
+        let agent: Reviewer
+        let id: String
+    }
+    let tasks: [Task]
+    let receipt = "同じ資料で2件を受け付けました。未送信です。メニューで担当ごとに確認してください。"
+}
+
 package struct Entry: Identifiable, Sendable {
     package let task: Summary
     package let chat: String
@@ -24,7 +33,7 @@ package final class Store: @unchecked Sendable {
     private let lock = NSLock()
     private let db: Database
 
-    private var availability: (Registration, Date, String)?
+    private var availability: [Reviewer: (Registration, Date, String)] = [:]
     package let home: String
     package init(_ paths: Paths) throws {
         home = paths.directory
@@ -48,34 +57,34 @@ package final class Store: @unchecked Sendable {
             guard Call.validID(call.thread) else { throw Failure.identity }
             let hasFiles = call.arguments["files"] != nil || call.arguments["diff"] != nil
             var materials = [Material]()
-            var source: Registration?
+            var sources = [Registration]()
             if hasFiles {
-                // Read only after checking ownership and replay. Revalidate both at commit.
+                // Freeze one copy outside the lock, then recheck both registrations at commit.
                 if let reply = try lock.withLock({ () throws -> Reply? in
-                    guard call.tool == .append || (call.tool == .create && call.arguments["agent"] == "claude"),
-                          let key = call.arguments["key"], Call.validID(key) else { throw Failure.invalid }
+                    guard let key = call.arguments["key"], Call.validID(key) else { throw Failure.invalid }
                     if let previous = try replay(call, key) { return previous }
-                    source = try registered()
-                    if call.tool == .append {
-                        let job = try target(call, keys: Set(call.arguments.keys).intersection(["id", "text", "key", "files", "diff"]))
-                        guard let pinned = job.review?.registration, pinned.sameAccount(source), pinned.root == source?.root
-                        else { throw Failure.invalid }
+                    sources = try recipients(call)
+                    guard let root = sources.first?.root, sources.allSatisfy({ $0.root == root }) else {
+                        throw Failure("指定資料を渡す担当に同じ資料フォルダを設定してください。")
                     }
                     return nil
                 }) { return reply }
-                materials = try Material.capture(call.arguments, root: source?.root, home: home)
+                materials = try Material.capture(call.arguments, root: sources.first?.root, home: home)
             }
             return try lock.withLock {
                 switch call.tool {
                 case .agents:
                     guard call.arguments.isEmpty else { throw Failure.invalid }
-                    guard let account = try registered() else { return try Reply(["agents": [[String: String]]()]) }
-                    var status = "利用可否は未確認。メニュー承認時に確認します。"
-                    if let (checked, date, state) = availability, checked == account,
-                       Date().timeIntervalSince(date) < 300 { status = state }
-                    return try Reply(["agents": [["agent": "claude", "name": "Claude Code",
-                        "model": account.model.rawValue, "effort": account.effort.isEmpty ? "非対応" : account.effort,
-                        "availability": status]]])
+                    let agents = try Reviewer.allCases.compactMap { reviewer -> [String: String]? in
+                        guard let account = try registered(reviewer) else { return nil }
+                        var status = "利用可否は未確認。メニュー承認時に確認します。"
+                        if let (checked, date, state) = availability[reviewer], checked == account,
+                           Date().timeIntervalSince(date) < 300 { status = state }
+                        return ["agent": reviewer.rawValue, "name": reviewer.title,
+                                "model": account.model.rawValue, "effort": account.effort.isEmpty ? "非対応" : account.effort,
+                                "availability": status]
+                    }
+                    return try Reply(["agents": agents])
                 case .list: return try list(call)
                 case .detail:
                     let job = try target(call, keys: ["id"])
@@ -83,7 +92,10 @@ package final class Store: @unchecked Sendable {
                     return try Reply(job)
                 default:
                     return try db.transaction {
-                        if hasFiles, source != (try registered()) { throw Failure.invalid }
+                        if hasFiles {
+                            if let key = call.arguments["key"], let prior = try replay(call, key) { return prior }
+                            guard sources == (try recipients(call)) else { throw Failure.invalid }
+                        }
                         return try mutate(call, materials)
                     }
                 }
@@ -92,6 +104,34 @@ package final class Store: @unchecked Sendable {
             return Reply(error: error)
         } catch {
             return Reply(error: .storage)
+        }
+    }
+
+    private func recipients(_ call: Call) throws -> [Registration] {
+        let args = call.arguments
+        let reviewers: [Reviewer]
+        switch call.tool {
+        case .pair:
+            guard args.keys.allSatisfy({ ["key", "text", "files", "diff"].contains($0) }) else { throw Failure.invalid }
+            reviewers = [.claude, .agy]
+        case .create:
+            guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff"].contains($0) }),
+                  let reviewer = Reviewer(rawValue: args["agent"] ?? "") else { throw Failure.invalid }
+            reviewers = [reviewer]
+        case .append:
+            let extras = Set(args.keys).intersection(["files", "diff"])
+            let job = try target(call, keys: extras.union(["id", "key", "text"]))
+            guard let pinned = job.review?.registration,
+                  let current = try registered(pinned.reviewer), pinned.sameAccount(current), pinned.root == current.root
+            else { throw Failure.invalid }
+            return [current]
+        default: throw Failure.invalid
+        }
+        return try reviewers.map { reviewer in
+            guard let account = try registered(reviewer) else {
+                throw Failure("メニューで \(reviewer.title) を登録してください。")
+            }
+            return account
         }
     }
 
@@ -143,7 +183,7 @@ package final class Store: @unchecked Sendable {
 
     private func mutate(_ call: Call, _ materials: [Material]) throws -> Reply {
         let args = call.arguments
-        let isMessage = call.tool == .create || call.tool == .append
+        let isMessage = [.create, .pair, .append].contains(call.tool)
         let request = try Reply(call).text
         let key = args["key"]
         if isMessage {
@@ -156,10 +196,21 @@ package final class Store: @unchecked Sendable {
         var job: Job
         let receipt: String
         switch call.tool {
-        case .create where args["agent"] == "claude":
-            guard args.keys.allSatisfy({ ["agent", "key", "text", "files", "diff"].contains($0) }),
-                  let text = args["text"] else { throw Failure.invalid }
-            guard let account = try registered() else { throw Failure("メニューで Claude Code を登録してください。") }
+        case .pair:
+            guard let key, let text = args["text"] else { throw Failure.invalid }
+            let accounts = try recipients(call)
+            var jobs = try accounts.map { try Job(registration: $0, text: text, materials: materials) }
+            let ids = jobs.map(\.id)
+            for i in jobs.indices {
+                jobs[i].review?.peerID = ids[1 - i]
+                try save(jobs[i], owner: call.thread, insert: true)
+            }
+            let reply = try Reply(PairReceipt(tasks: zip(accounts, ids).map { .init(agent: $0.reviewer, id: $1) }))
+            try db.execute("INSERT INTO receipts VALUES (?, ?, ?, ?)",
+                           [call.thread, key, fingerprint(request), try Reply(reply).text])
+            return reply
+        case .create where args["agent"] != "mock":
+            guard let text = args["text"], let account = try recipients(call).first else { throw Failure.invalid }
             job = try Job(registration: account, text: text, materials: materials)
             receipt = "未送信。メニューで内容を確認し送信してください。"
         case .create:
@@ -250,11 +301,17 @@ package final class Store: @unchecked Sendable {
         }
     }
 
-    private func registered() throws -> Registration? {
-        try db.query("SELECT value FROM settings WHERE key = 'claude'") { try $0.decode(Registration.self) }.first
+    private func registered(_ reviewer: Reviewer) throws -> Registration? {
+        let account = try db.query("SELECT value FROM settings WHERE key = ?", [reviewer.rawValue]) {
+            try $0.decode(Registration.self)
+        }.first
+        if let account, account.reviewer != reviewer { throw Failure.storage }
+        return account
     }
 
-    package func account() throws -> Registration? { try lock.withLock { try registered() } }
+    package func account(_ reviewer: Reviewer = .claude) throws -> Registration? {
+        try lock.withLock { try registered(reviewer) }
+    }
 
     func recordAvailability(_ account: Registration, _ usage: Usage?) {
         lock.withLock {
@@ -267,19 +324,23 @@ package final class Store: @unchecked Sendable {
             } else {
                 status = "利用可否を確認できません。ログイン・設定・利用枠をメニューで確認してください。"
             }
-            availability = (account, Date(), status)
+            availability[account.reviewer] = (account, Date(), status)
         }
     }
 
-    package func configure(_ value: Registration?) throws {
+    package func configure(_ value: Registration?, for reviewer: Reviewer = .claude) throws {
         try value?.validate()
         try lock.withLock {
+            let old = try registered(reviewer)
             if let value {
-                if let old = try registered(), !old.sameAccount(value) { throw Failure.invalid }
-                try db.execute("INSERT OR REPLACE INTO settings VALUES ('claude', ?)", [try Reply(value).text])
+                let other: Reviewer = reviewer == .claude ? .agy : .claude
+                guard value.reviewer == reviewer, old?.sameAccount(value) != false,
+                      try registered(other)?.id != value.id else { throw Failure.invalid }
+                try db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", [reviewer.rawValue, try Reply(value).text])
             } else {
-                try db.execute("DELETE FROM settings WHERE key = 'claude'")
+                try db.execute("DELETE FROM settings WHERE key = ?", [reviewer.rawValue])
             }
+            availability[reviewer] = nil
         }
     }
 
@@ -299,7 +360,14 @@ package final class Store: @unchecked Sendable {
                     (try $0.text(0), try $0.decode(Job.self, 1))
                 }).first, var review = row.1.review else { throw Failure.missing }
                 var job = row.1
-                let value = try change(&job, &review, registered())
+                let reviewer = review.registration.reviewer
+                guard job.agent == reviewer.title else { throw Failure.storage }
+                let value = try change(&job, &review, registered(reviewer))
+                if let session = job.sessionID, session != row.1.sessionID {
+                    guard row.1.sessionID == nil,
+                          try db.query("SELECT id FROM tasks WHERE json_extract(state, '$.sessionID') = ? COLLATE NOCASE LIMIT 1",
+                                       [session], map: { try $0.text(0) }).isEmpty else { throw Channel.mismatch }
+                }
                 job.review = review
                 try save(job, owner: row.0)
                 return value

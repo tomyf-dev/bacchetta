@@ -61,9 +61,27 @@ import Testing
         #expect(frozen.prompt.contains(part))
     }
     #expect(!frozen.prompt.contains("exclude this"))
+    let second = Registration(login: Login(binary: "/test/agy", email: "agy@example.invalid",
+        organization: "g1-pro-tier", plan: "Google AI Pro"), model: .neon, effort: "high", root: root)
+    try store.configure(second, for: .agy)
+    var shared = args
+    shared["agent"] = nil
+    shared["key"] = "both"
+    let pair = Call(thread: "A", tool: .pair, arguments: shared)
+    let receipt = store.respond(pair)
+    try #require(!receipt.isError)
+    let ids = try store.entries().filter { $0.task.peerID != nil }.map(\.id)
+    try #require(ids.count == 2)
     try write("notes.md", "updated")
     try write("a.txt", "changed")
     #expect(store.respond(call).text == reply.text)
+    #expect(store.respond(pair).text == receipt.text)
+    for paired in ids {
+        let job = try Store(paths).job(paired)
+        #expect(job.review?.pending?.prompt == frozen.prompt)
+        #expect(job.review?.pending?.materials == frozen.materials)
+        #expect(job.review?.peerID == ids.first(where: { $0 != paired }))
+    }
     let detail = store.respond(Call(thread: "A", tool: .detail, arguments: ["id": id]))
     #expect(!detail.text.contains("private fixture"))
     #expect(!detail.text.contains("staged"))

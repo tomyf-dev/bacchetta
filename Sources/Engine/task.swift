@@ -4,6 +4,7 @@ import Foundation
 package enum Phase: String, Codable, Sendable {
     case approval = "未送信・確認待ち"
     case checking = "送信条件の確認中"
+    case verifying = "回答の照合中"
     case held = "保留"
     case paused = "一時停止"
     case question = "回答待ち"
@@ -28,7 +29,7 @@ package struct Job: Identifiable, Codable, Sendable {
 
     init(registration: Registration, text: String, materials: [Material]) throws {
         self.init(text: text, seconds: 0, now: Date().timeIntervalSince1970)
-        agent = "Claude Code"
+        agent = registration.reviewer.title
         status = .approval
         review = Review(registration)
         try review?.add(text, materials)
@@ -83,9 +84,11 @@ package struct Summary: Identifiable, Codable, Sendable {
     package let manual: Bool
     package let notes: Int
     package let waiting: Bool?
+    package let peerID: String?
 
     init(_ job: Job) {
         id = job.id
+        peerID = job.review?.peerID
         agent = job.agent
         created = job.created
         status = job.status

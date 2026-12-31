@@ -15,7 +15,7 @@ private func quota(_ percent: Double? = 12, extra: Bool? = false) throws -> Usag
 }
 
 // Local stand-in for the CLI. It performs the control handshake and uses a real pipe.
-private struct Fixture: ReviewClient {
+struct ClaudeFixture: ReviewClient {
     let home: String
 
     func usage(_ registration: Registration) throws -> Usage {
@@ -114,7 +114,7 @@ final class ReviewTests {
     init() throws {
         paths = try Paths(directory: "/private/tmp/" + UUID().uuidString)
         store = try Store(paths)
-        runner = Runner(store: store, client: Fixture(home: paths.directory), changed: {})
+        runner = Runner(store: store, client: ClaudeFixture(home: paths.directory), changed: {})
     }
 
     deinit { try? FileManager.default.removeItem(atPath: paths.directory) }

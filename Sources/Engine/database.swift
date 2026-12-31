@@ -14,6 +14,9 @@ final class Database {
             throw Failure.storage
         }
         db = handle
+        // A cancelled reader may still be unwinding while a connection is
+        // reopened. Bound lock contention without replaying any transaction.
+        guard sqlite3_busy_timeout(db, 750) == SQLITE_OK else { throw Failure.storage }
         try execute("PRAGMA trusted_schema = OFF")
         try execute("""
             CREATE TABLE IF NOT EXISTS tasks (

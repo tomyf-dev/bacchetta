@@ -25,7 +25,8 @@ struct Panel: View {
             HStack {
                 if model.settings {
                     Button { model.settings = false; model.feedback = nil } label: { Label("一覧", systemImage: "chevron.left") }
-                    Text("Claude Code").bold()
+                        .disabled(model.working)
+                    Text(model.reviewer.title).bold()
                 } else if model.selected != nil {
                     Button { model.select(nil) } label: { Label("一覧", systemImage: "chevron.left") }
                 } else {
@@ -59,12 +60,15 @@ struct Panel: View {
                                     VStack(alignment: .leading, spacing: 5) {
                                         heading(entry, entry.task.status, entry.task.unread)
                                         Text(verbatim: entry.task.title).lineLimit(2).multilineTextAlignment(.leading)
-                                        if entry.task.waiting == true {
+                                        if entry.task.status == .held {
+                                            Label("保留の理由を確認", systemImage: "pause.circle").font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        } else if entry.task.waiting == true {
                                             Label("送信待ちの内容を確認", systemImage: "paperplane").font(.caption).foregroundStyle(.orange)
                                         } else if entry.task.notes > 0 {
                                             Text("追記 \(entry.task.notes) 件").font(.caption).foregroundStyle(.secondary)
                                         }
-                                    }.padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+                                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
                                 }.buttonStyle(.plain)
                             }
                         }
@@ -73,7 +77,7 @@ struct Panel: View {
             }
             Divider()
             HStack {
-                Text("Claude Code は確認後に送信 · 模擬担当はローカルのみ").foregroundStyle(.secondary)
+                Text("レビューは担当ごとに確認して送信").foregroundStyle(.secondary)
                 Spacer()
                 Button("終了") { NSApplication.shared.terminate(nil) }
             }.font(.caption)
@@ -86,11 +90,14 @@ struct Panel: View {
     private func heading(_ entry: Entry, _ status: Phase, _ unread: Bool) -> some View {
         HStack {
             if unread { Image(systemName: "circle.fill").foregroundStyle(.blue).accessibilityLabel("未読") }
-            Text("\(entry.task.agent == "mock" ? "模擬" : "Claude Code") · チャット \(entry.chat)").bold()
+            Text("\(entry.task.agent == "mock" ? "模擬" : entry.task.agent) · チャット \(entry.chat)").bold()
             Text(Date(timeIntervalSince1970: entry.task.created), format: .dateTime.month().day().hour().minute().second())
             Spacer()
-            Text(entry.task.manual && status == .running ? "作業中・手動" : status.rawValue)
-                .foregroundStyle(status == .completed ? Color.green : Color.accentColor)
+            HStack(spacing: 3) {
+                if status == .completed { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                if status == .held { Image(systemName: "pause.circle.fill").foregroundStyle(.orange) }
+                Text(entry.task.manual && status == .running ? "作業中・手動" : status.rawValue)
+            }.fontWeight(.medium).fixedSize()
         }.font(.caption).monospacedDigit()
     }
 
