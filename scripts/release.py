@@ -11,7 +11,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMULA = ROOT / "Formula/bacchetta.rb"
-FILES = ("LICENSE", "Package.swift", "scripts/bundle.sh", "scripts/info.plist", "scripts/smoke.py")
+INFO_PLIST = "Sources/Menu/Info.plist"
+FILES = ("LICENSE", "Package.swift", "scripts/bundle.sh", INFO_PLIST, "scripts/smoke.py")
 INPUTS = ("--", *FILES, "Sources", "Tests")
 
 
@@ -30,7 +31,7 @@ def sources():
         info, path = entry.decode().split("\t", 1)
         mode, oid, stage = info.split()
         if mode != "100644" or stage != "0" or (
-            path not in FILES and not re.fullmatch(r"(Sources|Tests)/[\w/]+\.swift", path)
+            path not in FILES and not re.fullmatch(r"(?:Sources|Tests)/(?:\w+/)+\w+(?:\+\w+)?\.swift", path)
         ):
             raise SystemExit("Unexpected input in the release index.")
         files[path] = git("cat-file", "blob", oid)
@@ -56,9 +57,9 @@ def main():
     parser.add_argument("--update-formula", action="store_true", help="Write the URL and digest instead of checking them")
     args = parser.parse_args()
     files = sources()
-    version = plistlib.loads(files["scripts/info.plist"])["CFBundleShortVersionString"]
+    version = plistlib.loads(files[INFO_PLIST])["CFBundleShortVersionString"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or (
-        f'static let version = "{version}"'.encode() not in files["Sources/Bridge/installation.swift"]
+        f'static let version = "{version}"'.encode() not in files["Sources/Bridge/Installation.swift"]
     ):
         raise SystemExit("Check the app and CLI versions.")
     name = f"bacchetta-{version}"

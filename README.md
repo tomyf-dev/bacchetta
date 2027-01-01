@@ -194,7 +194,7 @@ Bacchetta が Grok に渡すのは検索用の固定指示と確認した条件�
 
 ## 配布用ソースを作る
 
-保守者は Git の作業ツリーで `scripts/info.plist` の版とビルド番号、`Sources/Bridge/installation.swift` の版を更新します。ビルドと試験を済ませ、配布対象の変更を確認してステージしてから実行します。
+保守者は Git の作業ツリーで `Sources/Menu/Info.plist` の版とビルド番号、`Sources/Bridge/Installation.swift` の版を更新します。ビルドと試験を済ませ、配布対象の変更を確認してステージしてから実行します。
 
 ```sh
 /usr/bin/python3 -I -B scripts/release.py --update-formula

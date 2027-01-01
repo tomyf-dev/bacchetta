@@ -1,5 +1,4 @@
 import Bridge
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -193,101 +192,5 @@ package struct CodexCLI: ReviewClient {
         guard account.reviewer == .codex, review.sessionConfirmed == resume else { throw Channel.mismatch }
         let server = try open(account.login.binary, task: id, resume: resume)
         return try server.authorizedChannel(review, session: resume ? session : nil)
-    }
-}
-
-// Synchronous requests have a single reader. Once turn/start is sent, only
-// CodexSession reads this child's stdout, including replies to live steering.
-final class CodexServer: Sendable {
-    let child: Child
-    let binary: String
-    let paths: CodexCLI.Paths
-
-    init(child: Child, binary: String, paths: CodexCLI.Paths) throws {
-        self.child = child
-        self.binary = binary
-        self.paths = paths
-        let result = try request("initialize", ["clientInfo": ["name": "bacchetta", "title": "Bacchetta", "version": Installation.version],
-                                                "capabilities": ["experimentalApi": true]])
-        guard result["codexHome"] as? String == paths.state else { throw Failure.permissions }
-        try child.send(["method": "initialized", "params": Object()])
-    }
-
-    func request(_ method: String, _ params: Object) throws -> Object {
-        let id = UUID().uuidString
-        try child.send(["id": id, "method": method, "params": params])
-        let deadline = ContinuousClock.now + .seconds(25)
-        while true {
-            let event = try child.event(until: deadline)
-            if let name = event["method"] as? String {
-                guard event["id"] == nil, name != "error", name != "model/rerouted" else { throw CodexCLI.unavailable }
-                if name == "account/updated", !method.hasPrefix("account/"),
-                   (event["params"] as? Object)?["reason"] as? String != "workspaceRoutingReady" {
-                    throw CodexCLI.changed
-                }
-                continue
-            }
-            guard event["id"] as? String == id, event["error"] == nil, let value = event["result"] as? Object else {
-                throw method == "thread/resume" ? Channel.mismatch : CodexCLI.unavailable
-            }
-            return value
-        }
-    }
-
-    static func identity(_ info: Object, rates: Object, binary: String) throws -> Login {
-        guard flag(info["requiresOpenaiAuth"], is: true), let account = info["account"] as? Object,
-              account["type"] as? String == "chatgpt", let email = account["email"] as? String,
-              email.utf8.count <= 320, email.range(of: #"^[^\s@<>]+@[^\s@<>]+$"#, options: .regularExpression) != nil,
-              let plan = account["planType"] as? String, ["plus", "pro", "prolite", "promax"].contains(plan),
-              let workspace = rates["accountId"] as? String, !workspace.isEmpty else { throw CodexCLI.auth }
-        if let routing = info["workspaceRouting"], !(routing is NSNull) {
-            guard (routing as? Object)?["chatgptAccountId"] as? String == workspace else { throw CodexCLI.changed }
-        }
-        try Material.validateText(email)
-        let owner = [info["userId"] as? String ?? "", workspace].joined(separator: "\u{0}")
-        let fingerprint = Data(SHA256.hash(data: Data(owner.utf8))).base64EncodedString()
-        return Login(binary: binary, email: email, organization: "codex-" + fingerprint, plan: plan)
-    }
-
-    func account() throws -> (Login, Usage) {
-        let info = try request("account/read", ["refreshToken": false])
-        guard (info["account"] as? Object)?["type"] as? String == "chatgpt" else { throw CodexCLI.auth }
-        let rates = try request("account/rateLimits/read", ["supportsLunaReserve": false, "excludeResetCreditDetails": true])
-        let login = try Self.identity(info, rates: rates, binary: binary)
-        let current = try request("account/read", ["refreshToken": false])
-        guard try Self.identity(current, rates: rates, binary: binary) == login else { throw CodexCLI.changed }
-        return try (login, Usage(codex: rates, plan: login.plan))
-    }
-
-    func authorizedChannel(_ review: Review, session: String?) throws -> Channel {
-        let registration = review.registration
-        let (login, usage) = try account()
-        guard login == registration.login else { throw CodexCLI.changed }
-        try usage.requireNormal(registration.model)
-        guard try catalog()[registration.model]?.contains(registration.effort) == true else { throw CodexCLI.modelError }
-        return try channel(review, session: session)
-    }
-
-    func catalog() throws -> [Model: [String]] {
-        var choices = [Model: [String]]()
-        var params: Object = ["includeHidden": false, "limit": 100, "modelProvider": "openai"]
-        for _ in 0..<8 {
-            let list = try request("model/list", params)
-            guard let rows = list["data"] as? [Object] else { throw CodexCLI.modelError }
-            for row in rows {
-                guard let name = row["model"] as? String, let model = Model(rawValue: name), model.reviewer == .codex,
-                      flag(row["hidden"], is: false), let options = row["supportedReasoningEfforts"] as? [Object]
-                else { continue }
-                let supported = Set(options.compactMap { $0["reasoningEffort"] as? String })
-                let values = model.efforts.filter(supported.contains)
-                if !values.isEmpty { choices[model] = values }
-            }
-            guard let next = list["nextCursor"] as? String else {
-                guard !choices.isEmpty else { throw CodexCLI.modelError }
-                return choices
-            }
-            params["cursor"] = next
-        }
-        throw CodexCLI.modelError
     }
 }

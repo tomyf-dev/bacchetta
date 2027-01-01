@@ -2,7 +2,7 @@ class Bacchetta < Formula
   desc "Coordinate reviews, X searches and edits from Codex"
   homepage "https://github.com/tomyf-dev/bacchetta"
   url "https://github.com/tomyf-dev/bacchetta/releases/download/v0.8.0/bacchetta-0.8.0.tar.gz"
-  sha256 "a052884ce1cc50054a271a2438e00b2f1356aba8c4f4738c9ae2d026b63eb884"
+  sha256 "bae6a6a3f7955dbbf22d8e3e902a3009d7a4ac5bb9d927d00dfa58c06435e8dd"
   license "MIT"
 
   depends_on macos: :sonoma

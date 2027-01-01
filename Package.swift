@@ -11,8 +11,10 @@ let package = Package(
     targets: [
         .target(name: "Bridge"),
         .target(name: "Engine", dependencies: ["Bridge"]),
-        .executableTarget(name: "Menu", dependencies: ["Bridge", "Engine"]),
+        // scripts/bundle.sh installs Info.plist in the app bundle.
+        .executableTarget(name: "Menu", dependencies: ["Bridge", "Engine"], exclude: ["Info.plist"]),
         .executableTarget(name: "CLI", dependencies: ["Bridge"]),
+        .testTarget(name: "BridgeTests", dependencies: ["Bridge"]),
         .testTarget(name: "EngineTests", dependencies: ["Bridge", "Engine"]),
         .testTarget(name: "MenuTests", dependencies: ["Bridge", "Engine", "Menu"]),
     ]
