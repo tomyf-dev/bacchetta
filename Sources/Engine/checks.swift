@@ -77,7 +77,8 @@ extension WorkCopy {
             defer { child.stop() }
             let code = try child.checkExit()
             try verify()
-            return code == 0 ? (.passed, "終了コード 0") : (.failed, "終了コード \(code)（起動・構文エラーを含む）")
+            // Exit 0 does not show that any test function was called. Never report it as a pass.
+            return code == 0 ? (.finished, "終了コード 0。実行されたテストの有無と件数は確認していません。") : (.failed, "終了コード \(code)（起動・構文エラーを含む）")
         } catch {
             return (.unknown, "起動・隔離・正常終了を確認できません。制限は30秒、標準出力64 KiBです。")
         }

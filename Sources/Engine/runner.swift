@@ -92,6 +92,8 @@ package final class Runner: @unchecked Sendable {
                 try review.add(message, [])
             }
             guard let turn = review.pending else { throw Failure.invalid }
+            // Also check snapshots accepted by older versions before any external call.
+            try Material.validateText(turn.prompt)
             if first { job.status = .checking }
             review.attempt = token
             review.checking = turn.id
@@ -228,8 +230,9 @@ package final class Runner: @unchecked Sendable {
                 try channel.verify(event)
                 initialized = true
             case "rate_limit_event":
-                do { try lock.withLock { try reports[channel.registration.id]?.supplement(event) } }
-                catch {
+                do {
+                    try lock.withLock { try Usage.applyRateLimit(event, to: &reports[channel.registration.id]) }
+                } catch {
                     store.recordAvailability(channel.registration, nil)
                     throw error
                 }
@@ -281,9 +284,11 @@ package final class Runner: @unchecked Sendable {
         let answer = review.registration.redacted(raw, home: store.home, task: job.id)
         if review.order != nil {
             guard answer.utf8.elementsEqual(raw.utf8) else { throw ChangeSet.invalid }
-            try Material.validateShareable(answer)
-            // Decode escapes and check every replacement before persisting any agent-provided code.
-            if !answer.hasPrefix("質問：") {
+            if answer.hasPrefix("質問：") {
+                try Material.validateShareable(answer)
+            } else {
+                // Validate decoded fields and the reconstructed files. An escaped newline
+                // before a decorator must not turn into an email address in the JSON text.
                 _ = try ChangeSet(answer, review: review, home: store.home, id: job.id)
             }
         } else { try Material.validateText(answer) }

@@ -53,7 +53,10 @@ final class StoreTests {
         #expect(try job("B", b).unread)
         #expect(!(send("A", .finish, ["id": a]).isError))
         #expect(try #require(job("A", a).result).contains("補足"))
-        #expect(!(send("A", .read, ["id": a]).isError))
+        let version = try job("A", a).currentReadVersion
+        #expect(send("A", .read, ["id": a]).isError)
+        #expect(send("B", .read, ["id": a, "readVersion": version]).isError)
+        #expect(!send("A", .read, ["id": a, "readVersion": version]).isError)
         store = try Store(paths)
         #expect(!(try job("A", a).unread))
         #expect(try job("B", b).unread)
@@ -146,7 +149,7 @@ final class StoreTests {
         #expect(finished.sessionID == session)
         #expect(finished.status == .completed)
         #expect(finished.messages == ["確認", "追加"])
-        _ = try store.local(tool: .read, id: id)
+        _ = try store.local(tool: .read, id: id, readVersion: finished.currentReadVersion)
         #expect(!(try job("A", id).unread))
     }
 

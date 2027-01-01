@@ -31,6 +31,8 @@ package struct Entry: Identifiable, Sendable {
 // No callbacks into the menu or the transport while holding the lock.
 package final class Store: @unchecked Sendable {
     private let lock = NSLock()
+    private let sharing = NSCondition()
+    private var awaitingOutput = Set<String>()
     private let db: Database
 
     private var availability: [Reviewer: (Registration, Date, String)] = [:]
@@ -67,9 +69,46 @@ package final class Store: @unchecked Sendable {
         try lock.withLock { try db.transaction { try library.delete(item) } }
     }
 
+    // Only serialize deliveries to the same chat. A stalled hook must not tie
+    // up another chat, the store lock or a SQLite transaction.
+    package func share(_ call: Call, deliver: (Reply) throws -> Void) throws {
+        guard Call.validID(call.thread), call.tool.sharesContext else {
+            try deliver(Reply(error: .invalid))
+            return
+        }
+        sharing.lock()
+        while awaitingOutput.contains(call.thread) { sharing.wait() }
+        awaitingOutput.insert(call.thread)
+        sharing.unlock()
+        defer {
+            sharing.lock()
+            awaitingOutput.remove(call.thread)
+            sharing.broadcast()
+            sharing.unlock()
+        }
+        let offer: Library.Offer
+        do {
+            offer = try lock.withLock {
+                try db.transaction {
+                    try call.tool == .context ? library.context(call) : library.open(call)
+                }
+            }
+        } catch {
+            try deliver(Reply(error: error as? Failure ?? .storage))
+            return
+        }
+        try deliver(offer.reply)
+        try lock.withLock { try db.transaction(offer.confirm) }
+    }
+
     package func respond(_ call: Call) -> Reply {
         do {
             guard Call.validID(call.thread) else { throw Failure.identity }
+            if call.tool.sharesContext {
+                var reply = Reply(error: .unknown)
+                try share(call) { reply = $0 }
+                return reply
+            }
             let hasFiles = call.tool == .implement || call.arguments["files"] != nil || call.arguments["diff"] != nil
             var materials = [Material]()
             var order: WorkOrder?
@@ -93,8 +132,6 @@ package final class Store: @unchecked Sendable {
             }
             return try lock.withLock {
                 switch call.tool {
-                case .context: return try db.transaction { try library.context(call) }
-                case .skill: return try db.transaction { try library.open(call) }
                 case .agents:
                     guard call.arguments.isEmpty else { throw Failure.invalid }
                     let agents = try Reviewer.allCases.compactMap { reviewer -> [String: String]? in
@@ -109,8 +146,9 @@ package final class Store: @unchecked Sendable {
                     return try Reply(["agents": agents])
                 case .list: return try list(call)
                 case .detail:
-                    let job = try target(call, keys: ["id"])
+                    var job = try target(call, keys: ["id"])
                     if let review = job.review { return try Reply(ReviewReply(job, review)) }
+                    job.readVersion = job.currentReadVersion
                     return try Reply(job)
                 default:
                     return try db.transaction {
@@ -226,6 +264,7 @@ package final class Store: @unchecked Sendable {
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !text.utf8.contains(0), text.utf8.count <= 8192 else { throw Failure.invalid }
             if let previous = try replay(call, key) { return previous }
+            try Material.validateText(text)
         }
 
         var job: Job
@@ -285,6 +324,14 @@ package final class Store: @unchecked Sendable {
             job = try target(call, keys: extras.union(["id", "key", "text"]))
             guard extras.subtracting(["skill"]).isEmpty || job.review != nil else { throw Failure.invalid }
             guard let text = args["text"] else { throw Failure.invalid }
+            if let review = job.review {
+                let original = review.registration
+                guard let current = try registered(original.reviewer), original.sameAccount(current),
+                      review.order == nil || current.root == original.root,
+                      job.sessionID == nil || review.sessionConfirmed || review.active else {
+                    throw Failure("元の登録または会話を確認できないため追記できません。新たに依頼してください。")
+                }
+            }
             if let review = job.review, review.order != nil {
                 guard extras.subtracting(["skill"]).isEmpty, review.latestWork?.testState != .running else { throw Failure.invalid }
                 job.review?.clearRequest()
@@ -298,7 +345,10 @@ package final class Store: @unchecked Sendable {
                 receipt = job.status == .queued ? "送信待ち" : "模擬担当が受付済み"
             }
         case .read:
-            job = try target(call, keys: ["id"])
+            job = try target(call, keys: ["id", "readVersion"])
+            guard args["readVersion"] == job.currentReadVersion else {
+                throw Failure("新しい結果があります。最新の内容を確認してから既読にしてください。")
+            }
             guard job.status == .completed || job.review != nil else { throw Failure("未完了です。") }
             job.unread = false
             receipt = "既読"
@@ -424,39 +474,55 @@ package final class Store: @unchecked Sendable {
 
     @discardableResult
     func update<T>(_ id: String, validating pending: UUID? = nil, _ change: (inout Job, inout Review, Registration?) throws -> T) throws -> T {
-        try lock.withLock {
-            try db.transaction {
-                guard let row = try db.query("SELECT thread, state FROM tasks WHERE id = ?", [id], map: {
-                    (try $0.text(0), try $0.decode(Job.self, 1))
-                }).first, var review = row.1.review else { throw Failure.missing }
-                var job = row.1
-                if let pending {
-                    guard let turn = review.pending, turn.id == pending else { throw Channel.mismatch }
-                    if let use = job.skills?.first(where: { $0.number == turn.number }) {
-                        try library.checkPending(use)
-                    }
+        try lock.withLock { try updateLocked(id, validating: pending, change) }
+    }
+
+    private func updateLocked<T>(_ id: String, validating pending: UUID? = nil,
+                                 _ change: (inout Job, inout Review, Registration?) throws -> T) throws -> T {
+        try db.transaction {
+            guard let row = try db.query("SELECT thread, state FROM tasks WHERE id = ?", [id], map: {
+                (try $0.text(0), try $0.decode(Job.self, 1))
+            }).first, var review = row.1.review else { throw Failure.missing }
+            var job = row.1
+            if let pending {
+                guard let turn = review.pending, turn.id == pending else { throw Channel.mismatch }
+                if let use = job.skills?.first(where: { $0.number == turn.number }) {
+                    try library.checkPending(use)
                 }
-                let reviewer = review.registration.reviewer
-                guard job.agent == reviewer.title else { throw Failure.storage }
-                let value = try change(&job, &review, registered(reviewer))
-                if let session = job.sessionID, session != row.1.sessionID {
-                    guard row.1.sessionID == nil,
-                          try db.query("SELECT id FROM tasks WHERE json_extract(state, '$.sessionID') = ? COLLATE NOCASE LIMIT 1",
-                                       [session], map: { try $0.text(0) }).isEmpty else { throw Channel.mismatch }
-                }
-                job.review = review
-                try save(job, owner: row.0)
-                return value
             }
+            let reviewer = review.registration.reviewer
+            guard job.agent == reviewer.title else { throw Failure.storage }
+            let value = try change(&job, &review, registered(reviewer))
+            if let session = job.sessionID, session != row.1.sessionID {
+                guard row.1.sessionID == nil,
+                      try db.query("SELECT id FROM tasks WHERE json_extract(state, '$.sessionID') = ? COLLATE NOCASE LIMIT 1",
+                                   [session], map: { try $0.text(0) }).isEmpty else { throw Channel.mismatch }
+            }
+            job.review = review
+            try save(job, owner: row.0)
+            return value
         }
     }
 
-    package func local(tool: Tool, id: String, text: String? = nil) throws -> Reply {
+    typealias ReviewChange = (inout Job, inout Review, Registration?) throws -> Void
+
+    // Only for applying a work copy. Each write commits on its own, but the lock is held
+    // from the first mark through the file exchange to the final result.
+    func withApplyTransactions(_ id: String, _ body: (_ write: (ReviewChange) throws -> Void) throws -> Void) throws {
+        try lock.withLock {
+            try db.execute("PRAGMA fullfsync = ON")
+            defer { try? db.execute("PRAGMA fullfsync = OFF") }
+            try body { change in try updateLocked(id, change) }
+        }
+    }
+
+    package func local(tool: Tool, id: String, text: String? = nil, readVersion: String? = nil) throws -> Reply {
         let owner = try lock.withLock {
             try db.query("SELECT thread FROM tasks WHERE id = ?", [id]) { try $0.text(0) }.first
         }
         guard let owner, [.detail, .append, .read, .finish].contains(tool) else { throw Failure.missing }
         var args = ["id": id]
+        if tool == .read { args["readVersion"] = readVersion }
         if let text {
             args["text"] = text
             args["key"] = "menu-" + UUID().uuidString

@@ -14,5 +14,6 @@ let package = Package(
         .executableTarget(name: "Menu", dependencies: ["Bridge", "Engine"]),
         .executableTarget(name: "CLI", dependencies: ["Bridge"]),
         .testTarget(name: "EngineTests", dependencies: ["Bridge", "Engine"]),
+        .testTarget(name: "MenuTests", dependencies: ["Bridge", "Engine", "Menu"]),
     ]
 )

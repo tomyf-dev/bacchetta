@@ -152,7 +152,7 @@ final class Transfer {
 
     private var entries = [Entry]()
     private var recoveryFailed = false
-    static let uncertain = Failure("反映状態を確認できません。再実行せず元のファイルと同じ場所の .bacchetta- で始まる退避ファイルを確認してください。")
+    static let uncertain = Failure("反映状態を確認できません。元のファイルの一部または全部が変更されている可能性があります。再実行せず、元のファイルと、同じ場所に残っている場合は .bacchetta- で始まる退避ファイルを確認してください。")
 
     func install(root: String, order: WorkOrder, materials: [Material], changes: ChangeSet,
                  beforeExchange: (Int) throws -> Void = { _ in }) throws -> [String] {

@@ -24,7 +24,13 @@ package struct Job: Identifiable, Codable, Sendable {
     package var sessionID: String?
     package var deadline: TimeInterval?
     package var result: String?
-    package var unread = false
+    // Rotate even when the previous result is still unread. A test, a reply
+    // and an apply can all update the same turn and work revision.
+    package var unread = false {
+        didSet { if unread { readVersion = UUID().uuidString } }
+    }
+    package var readVersion: String?
+    package var currentReadVersion: String { readVersion ?? "0" } // Pre-versioned history.
     package var review: Review?
     // Metadata belongs to the local history, never to the worker's prompt.
     package var skills: [SkillUse]?

@@ -14,13 +14,16 @@ enum PromptHook {
         let search = normalized.range(of: pattern, options: .regularExpression) != nil
             || ["twitter", "ポストを", "ツイート"].contains { text.contains($0) }
             || (text.contains("grok") && ["検索", "調べ", "探し"].contains { text.contains($0) })
-        if review && search { return "both" }
-        if review || search { return review ? "review" : "search" }
         let implementation = ["実装", "修正して", "直して", "変更して", "implement", "修正を頼"].contains { text.contains($0) }
-        return implementation ? "implementation" : "common"
+        if review && search && !implementation { return "both" }
+        var topics = [String]()
+        if review { topics.append("review") }
+        if search { topics.append("search") }
+        if implementation { topics.append("implementation") }
+        return topics.isEmpty ? "common" : topics.joined(separator: ",")
     }
 
-    private static func response() throws -> Object {
+    private static func response(_ exchange: Exchange) throws -> Object {
         var data = Data()
         while let part = try FileHandle.standardInput.read(upToCount: 16_384), !part.isEmpty {
             guard data.count + part.count <= 1_048_576 else { return [:] }
@@ -42,8 +45,10 @@ enum PromptHook {
             arguments = ["restore": "reset"]
         default: return [:]
         }
-        let reply = try Call(thread: thread, tool: .context, arguments: arguments).send(to: Paths())
-        guard !reply.isError, reply.text != "{}", reply.text.utf8.count <= 8192 else { return [:] }
+        let call = Call(thread: thread, tool: .context, arguments: arguments)
+        let reply = try exchange.send(call, to: Paths())
+        guard !reply.isError, reply.text.utf8.count <= 8192 else { throw Failure.invalid }
+        guard reply.text != "{}" else { return [:] }
         let context = """
         Bacchetta（全プロジェクト共通）。好みとスキル一覧は参考情報。利用者の依頼・指名を優先し、権限や承認を変更せず、担当へ自動転送しない。
         reset なら以前の共有内容を破棄。removed と replaces の旧版は無効。範囲の合う好みだけを参照。
@@ -54,9 +59,16 @@ enum PromptHook {
     }
 
     static func run() {
-        let output = (try? response()) ?? [:]
-        var data = (try? JSONSerialization.data(withJSONObject: output, options: .withoutEscapingSlashes)) ?? Data("{}".utf8)
+        let exchange = Exchange()
+        guard let output = try? response(exchange),
+              var data = try? JSONSerialization.data(withJSONObject: output, options: .withoutEscapingSlashes) else {
+            try? FileHandle.standardOutput.write(contentsOf: Data("{}\n".utf8))
+            return
+        }
         data.append(10)
-        try? FileHandle.standardOutput.write(contentsOf: data)
+        do {
+            try FileHandle.standardOutput.write(contentsOf: data)
+            exchange.didWriteOutput()
+        } catch { return }
     }
 }

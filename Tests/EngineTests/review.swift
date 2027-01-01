@@ -62,9 +62,11 @@ struct ClaudeFixture: ReviewClient {
             if "disconnect" in text: break
             if "wait" in text:
                 while not os.path.exists("go"): time.sleep(.01)
-            event("rate_limit_event",rate_limit_info=dict(rateLimitType="five_hour",resetsAt=12345,status="allowed"))
+            event("rate_limit_event",rate_limit_info=dict(rateLimitType="five_hour",resetsAt=12345,
+                  status="rejected" if "rejected" in text else "allowed",isUsingOverage="overage" in text))
             answer="質問：対象は？" if "ask" in text else "助言\n反映："+text.splitlines()[0].split()[-1]
             if "echo" in text: answer="静的確認 Review@Example.invalid "+os.getcwd()+" /test/claude test-org @MainActor"
+            if "unsafe-output" in text: answer="xai-"+"0"*24
             if text.startswith("実装依頼") and os.path.exists("proposal"):
                 with open("proposal",encoding="utf-8") as f: answer=f.read()
             billing="claude-sonnet-5-5" if "different usage" in text else model
@@ -151,6 +153,35 @@ final class ReviewTests {
         throw Failure("時間切れ \(calls.count) \(latest.review?.turns.map(\.delivery) ?? []) \(latest.status.rawValue) \(latest.review?.reason ?? "")")
     }
 
+    @Test(arguments: ["overage", "rejected", "allowed"], [true, false])
+    func rateLimitDuringGeneration(_ mode: String, _ clearCache: Bool) throws {
+        let job = try create("wait " + mode)
+        try runner.approve(job)
+        _ = try wait(job) { $0.review?.turns.first?.delivery == .accepted }
+        #expect(runner.report(account.id) != nil)
+        if clearCache {
+            try touch("failure")
+            #expect(throws: Failure.self) { _ = try runner.refresh(account) }
+            #expect(runner.report(account.id) == nil)
+        }
+        try touch("go")
+        _ = try wait(job) { $0.status == .held || $0.status == .completed }
+        let saved = try Store(paths).job(job.id)
+        #expect((runner.report(account.id) == nil) == clearCache)
+        if mode == "allowed" {
+            #expect(saved.status == .completed && saved.review?.turns.first?.answer != nil)
+            if !clearCache {
+                #expect(runner.report(account.id)?.limits.first?.reset == Date(timeIntervalSince1970: 12345))
+            }
+        } else {
+            #expect(saved.status == .held && saved.result == nil)
+            #expect(saved.review?.turns.first?.answer == nil && saved.review?.turns.first?.delivery == .unknown)
+            #expect(saved.review?.reason?.contains("上限通知") == true)
+            #expect(!send(["id": job.id], .detail).text.contains(#""answer""#))
+            #expect(send([:], .agents).text.contains("利用可否を確認できません"))
+        }
+    }
+
     @Test func transcriptBindsSessionToKnownTurns() throws {
         let home = paths.directory
         let session = UUID().uuidString.lowercased()
@@ -180,6 +211,26 @@ final class ReviewTests {
         try FileManager.default.moveItem(at: file, to: moved)
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: moved)
         #expect(throws: Failure.self) { try verify() }
+    }
+
+    @Test func recognizableCredentialsInRepliesAreNotStored() throws {
+        let job = try create("unsafe-output")
+        try runner.approve(job)
+        let done = try wait(job) { $0.status == .held || $0.status == .completed }
+        #expect(done.status == .held)
+        let saved = try Store(paths).job(job.id)
+        #expect(saved.result == nil && saved.review?.turns.first?.answer == nil)
+        #expect(!send(["id": job.id], .detail).text.contains("xai-"))
+    }
+
+    @Test func preexistingUnsafeRequestIsRejectedBeforeConnecting() throws {
+        let job = try create("確認")
+        try store.update(job.id) { _, review, _ in
+            review.turns[0].text = "ya29." + String(repeating: "0", count: 24)
+        }
+        let restored = try store.job(job.id)
+        #expect(throws: Failure.self) { try runner.approve(restored) }
+        #expect(calls.isEmpty && runner.report(account.id) == nil)
     }
 
     @Test func answerPrivacyBeforePersistenceAndMCP() throws {
@@ -267,7 +318,7 @@ final class ReviewTests {
         #expect(!detail.contains(login.email))
         #expect(!detail.contains("partial"))
         #expect(!detail.contains("not final"))
-        #expect(!send(["id": job.id], .read).isError)
+        #expect(!send(["id": job.id, "readVersion": result.currentReadVersion], .read).isError)
         #expect(try !store.job(job.id).unread)
         try runner.stop(result, cancel: true)
         #expect(try store.job(job.id).result == result.result)

@@ -14,6 +14,10 @@ package enum Tool: String, Codable, CaseIterable, Sendable {
     case append = "append_task"
     case read = "mark_read"
     case finish = "finish_mock"
+
+    package var sharesContext: Bool { self == .context || self == .skill }
+    package static let topics = ["common", "review", "search", "implementation", "both",
+                                 "review,implementation", "search,implementation", "review,search,implementation"]
 }
 
 package struct Call: Codable, Sendable {

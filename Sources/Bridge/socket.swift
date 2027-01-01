@@ -69,21 +69,40 @@ private enum Wire {
     }
 }
 
-extension Call {
-    package func send(to paths: Paths) throws -> Reply {
+// One exchange per input. Shared context advances only after the CLI has
+// written the entire output. A closed socket leaves the delta available.
+package final class Exchange {
+    private var awaitingOutput: Int32?
+    package init() {}
+
+    deinit { if let fd = awaitingOutput { close(fd) } }
+
+    package func send(_ call: Call, to paths: Paths) throws -> Reply {
+        guard awaitingOutput == nil else { throw Failure.invalid }
         try paths.checkDirectory()
         guard let inode = try paths.checkSocket() else { throw Failure.offline }
         let fd = try Wire.socketFD()
-        defer { close(fd) }
+        defer { if awaitingOutput == nil { close(fd) } }
         guard Wire.address(paths.endpoint, { connect(fd, $0, $1) }) == 0 else { throw Failure.offline }
         try Wire.verifyPeer(fd)
         guard try paths.checkSocket() == inode else { throw Failure.permissions }
         do {
-            try Wire.write(self, to: fd)
-            return try Wire.read(Reply.self, from: fd, limit: 2_097_152)
+            try Wire.write(call, to: fd)
+            let reply = try Wire.read(Reply.self, from: fd, limit: 2_097_152)
+            if call.tool.sharesContext && !reply.isError { awaitingOutput = fd }
+            return reply
         } catch {
             throw Failure.unknown
         }
+    }
+
+    package func didWriteOutput() {
+        guard let fd = awaitingOutput else { return }
+        defer { awaitingOutput = nil; close(fd) }
+        // Never repeat output on an uncertain acknowledgement. Wait for
+        // the commit before the next read_skill can use the new version.
+        try? Wire.write(true, to: fd)
+        _ = try? Wire.read(Bool.self, from: fd, limit: 8)
     }
 }
 
@@ -133,7 +152,8 @@ package final class Listener: Sendable {
         close(lock)
     }
 
-    package func start(handle: @escaping @Sendable (Call) -> Reply) {
+    package func start(share: @escaping @Sendable (Call, (Reply) throws -> Void) throws -> Void,
+                       handle: @escaping @Sendable (Call) -> Reply) {
         let slots = DispatchSemaphore(value: 12)
         DispatchQueue.global(qos: .utility).async { [self] in
             while true {
@@ -154,7 +174,17 @@ package final class Listener: Sendable {
                         try paths.checkDirectory()
                         guard try paths.checkSocket() == inode else { return }
                         let call = try Wire.read(Call.self, from: client, limit: 131_072)
-                        try Wire.write(handle(call), to: client)
+                        if call.tool.sharesContext {
+                            try share(call) { reply in
+                                try Wire.write(reply, to: client)
+                                if !reply.isError, try !Wire.read(Bool.self, from: client, limit: 8) {
+                                    throw Failure.unknown
+                                }
+                            }
+                            try Wire.write(true, to: client)
+                        } else {
+                            try Wire.write(handle(call), to: client)
+                        }
                     } catch {
                         // Invalid or interrupted connection. Never log payloads or replay writes.
                     }

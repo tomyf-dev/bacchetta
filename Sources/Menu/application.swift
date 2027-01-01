@@ -121,7 +121,7 @@ final class MenuModel {
     }
 
     func start(_ listener: Listener) {
-        listener.start { [store] call in
+        listener.start(share: store.share) { [store] call in
             let reply = store.respond(call)
             if !reply.isError, [.create, .pair, .search, .implement, .apply, .append, .finish, .read].contains(call.tool) {
                 Task { @MainActor in
@@ -332,7 +332,8 @@ final class MenuModel {
         guard selected?.id == job.id else { return }
         do {
             try runner.approve(job, message: message, topUpOff: topUpOff)
-            if message != nil { drafts[job.id] = nil }
+            // The fixed continuation text is not the draft. Clear only what was actually sent.
+            if let message, drafts[job.id]?.utf8.elementsEqual(message.utf8) == true { drafts[job.id] = nil }
             feedback = nil
             refresh()
         } catch { feedback = (error as? Failure ?? .storage).message }
@@ -361,12 +362,14 @@ final class MenuModel {
     func perform(_ tool: Tool, for job: Job) {
         guard selected?.id == job.id else { return }
         do {
-            _ = try store.local(tool: tool, id: job.id, text: tool == .append ? drafts[job.id] : nil)
+            _ = try store.local(tool: tool, id: job.id, text: tool == .append ? drafts[job.id] : nil,
+                                readVersion: job.currentReadVersion)
             if tool == .append { drafts[job.id] = nil }
             if tool == .finish { schedule() }
             feedback = nil
             refresh()
         } catch {
+            if tool == .read { refresh() }
             feedback = (error as? Failure ?? .storage).message
         }
     }

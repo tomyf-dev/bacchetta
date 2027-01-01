@@ -234,10 +234,14 @@ private struct XFixture: ReviewClient {
                 else:
                     with open("history") as f: sid,history=json.load(f)
                     assert p["sessionId"]==sid
+                    if flag("drop-last"):history=history[:-1]
+                    original=sid
+                    if flag("wrong-replay-id"):sid=str(uuid.uuid4())
                     for query in history:
                         chunk("user_message_chunk",query+("!" if flag("foreign") else ""))
                         event("tool_call",status="completed",rawInput=dict(variant="XSearch",backend=True))
-                    data=dict(_meta=dict(sessionId=sid))
+                    sid=original
+                    data=dict(_meta=dict(sessionId=str(uuid.uuid4()) if flag("wrong-load-id") else sid))
                 options=[dict(id="model",currentValue="other" if flag("model") else "grok-4.7"),
                          dict(id="reasoning_effort",currentValue="high" if flag("effort") else "medium")]
                 reply(**data,models=dict(currentModelId="grok-4.7"),configOptions=options)
@@ -245,9 +249,10 @@ private struct XFixture: ReviewClient {
                 query=p["prompt"][0]["text"]
                 assert p==dict(sessionId=sid,prompt=[dict(type="text",text=query)])
                 assert query==sys.argv[2]
-                history.append(query)
-                with open("history","w") as f: json.dump([sid,history],f)
                 with open("calls","a") as f: print(query,file=f)
+                if not flag("drop-before-record"):history.append(query)
+                with open("history","w") as f: json.dump([sid,history],f)
+                if flag("drop-before-record"):break
                 if flag("permission"):
                     emit(method="session/request_permission",id=77,params=dict(sessionId=sid));continue
                 if flag("disconnect"):break
@@ -388,7 +393,9 @@ final class XSearchTests {
         #expect(other.sessionID == done.sessionID && calls(a) == [terms, "Swift until:2026-04-05"])
         #expect(other.review?.turns.compactMap { $0.search?.status } == [.verified, .noVerifiedPosts])
         #expect(other.review?.turns.last?.search?.posts.isEmpty == true)
-        #expect(!send(.read, ["id": a.id]).isError)
+        #expect(send(.read, ["id": a.id, "readVersion": done.currentReadVersion]).isError)
+        #expect(try opened.job(a.id).unread)
+        #expect(!send(.read, ["id": a.id, "readVersion": other.currentReadVersion]).isError)
         #expect(try !opened.job(a.id).unread)
         try flag("foreign")
         _ = try opened.local(tool: .append, id: a.id, text: "new")
@@ -447,6 +454,25 @@ final class XSearchTests {
         let end = try wait(a) { $0.status == .completed }
         #expect(end.sessionID == active.sessionID && calls(a) == [terms, "Swift"])
         #expect(end.review?.turns.first?.search == nil && end.review?.turns.last?.search?.status == .verified)
+    }
+
+    @Test func textFollowUpRequiresTheOriginalRegistrationBeforeReceipt() throws {
+        let job = try create()
+        try runner.approve(job, topUpOff: true)
+        let done = try wait(job) { $0.status == .completed }
+        let next = ["key": "follow", "id": done.id, "text": "another search"]
+        try store.configure(nil, for: .grok)
+        #expect(send(.append, next).isError)
+        let replacement = Registration(login: account.login, model: account.model, effort: account.effort, root: nil)
+        try store.configure(replacement, for: .grok)
+        #expect(send(.append, next).isError)
+        let saved = try Store(paths).job(done.id)
+        #expect(saved.status == .completed && saved.review?.pending == nil)
+        #expect(saved.messages == done.messages && calls(done) == [terms])
+        try store.configure(nil, for: .grok)
+        try store.configure(account, for: .grok)
+        #expect(!send(.append, next).isError)
+        #expect(try store.job(done.id).review?.pending?.text == "another search")
     }
 
     @Test func followUpWaitsForSeparateApproval() throws {

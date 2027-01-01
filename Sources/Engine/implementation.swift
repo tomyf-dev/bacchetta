@@ -68,7 +68,17 @@ package struct WorkOrder: Codable, Sendable {
 }
 
 package enum TestState: String, Codable, Sendable {
-    case unrun = "未実施", running = "テスト中", passed = "成功", failed = "失敗", unknown = "確認不能"
+    case unrun = "未実施", running = "テスト中", finished = "正常終了・件数不明", failed = "失敗", unknown = "確認不能"
+
+    // Earlier versions saved exit 0 as a pass. It never meant more than a normal exit.
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        guard let state = value == "成功" ? .finished : TestState(rawValue: value) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown test state")
+        }
+        self = state
+    }
 }
 
 package struct WorkResult: Codable, Equatable, Sendable {
@@ -87,8 +97,8 @@ package struct WorkResult: Codable, Equatable, Sendable {
     package var canApply: Bool { !changed.isEmpty && !applied && testState != .running && warning == nil }
 
     package var label: String {
-        if applied { return "反映済み" }
         if warning != nil { return "要確認" }
+        if applied { return "反映済み" }
         if testState == .running { return testState.rawValue }
         if !conflicts.isEmpty { return "競合あり" }
         if changed.isEmpty { return "変更なし" }
@@ -133,6 +143,19 @@ struct ChangeSet {
         }
     }
 
+    // JSONSerialization collapses duplicate keys. We keep the original reply for
+    // session matching, so no unvalidated values may hide behind a duplicate.
+    private static func memberCount(_ json: String) -> Int {
+        var count = 0, quoted = false, escaped = false
+        for byte in json.utf8 {
+            if escaped { escaped = false }
+            else if quoted && byte == UInt8(ascii: "\\") { escaped = true }
+            else if byte == UInt8(ascii: "\"") { quoted.toggle() }
+            else if !quoted && byte == UInt8(ascii: ":") { count += 1 }
+        }
+        return count
+    }
+
     init(_ answer: String, order: WorkOrder, materials: [Material], check: (String) throws -> Void) throws {
         guard answer.utf8.count <= 65_536,
               let object = try? JSONSerialization.jsonObject(with: Data(answer.utf8)) as? Object,
@@ -140,7 +163,8 @@ struct ChangeSet {
               let summary = object["summary"] as? String, summary.utf8.count <= 4096,
               !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let unverified = object["unverified"] as? [String], unverified.count <= 32,
-              let edits = object["edits"] as? [[String: String]], edits.count <= 64
+              let edits = object["edits"] as? [[String: String]], edits.count <= 64,
+              Self.memberCount(answer) == 3 + 3 * edits.count
         else { throw Self.invalid }
         try check(summary)
         for item in unverified {
@@ -154,6 +178,7 @@ struct ChangeSet {
             guard edit.count == 3, let path = edit["path"],
                   order.targets.contains(where: { $0.utf8.elementsEqual(path.utf8) }),
                   let find = edit["find"], let replacement = edit["replace"] else { throw Self.invalid }
+            try check(path)
             try check(find)
             try check(replacement)
             var bytes = files[path] ?? Data()

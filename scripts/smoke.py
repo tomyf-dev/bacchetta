@@ -46,6 +46,7 @@ def call(env, thread, name, args, error=False):
     assert "agy,codex" in definitions["request_reviews"]["properties"]["agents"]["enum"]
     assert set(definitions["request_implementation"]["required"]) == {"agent", "text", "key", "targets", "criteria"}
     assert set(definitions["request_apply"]["properties"]) == {"id", "key", "revision"}
+    assert set(definitions["mark_read"]["required"]) == {"id", "readVersion"}
     assert "implementation" in definitions["get_context"]["properties"]["topic"]["enum"]
     assert reply["id"] == "test" and reply["result"]["isError"] == error
     text = reply["result"]["content"][0]["text"]
@@ -99,6 +100,15 @@ def rejected(env):
 
 
 def exercise_hooks(env, database):
+    def disconnected(chat):
+        # Close the read end before launch: the CLI cannot deliver this delta.
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        data = dict(hook_event_name="UserPromptSubmit", session_id=chat, prompt="X 検索")
+        with os.fdopen(write_end, "wb") as sink:
+            subprocess.run([CLI, "hook"], env=env, input=json.dumps(data), text=True,
+                           stdout=sink, stderr=subprocess.PIPE, timeout=6)
+
     def hook(chat, prompt="", **params):
         data = dict(hook_event_name="UserPromptSubmit", session_id=chat, prompt=prompt)
         data.update(params)
@@ -131,6 +141,28 @@ def exercise_hooks(env, database):
         assert [row["ref"] for row in first["added"]] == ["m1.1", "m2.1", "s4.1"]
         assert set(first["added"][-1]) == {"ref", "name", "purpose"}
         assert not hook("topic", "X 検索")
+        disconnected("retry")
+        assert hook("retry", "X 検索") == first
+        assert not hook("retry", "X 検索")
+        # Another chat can finish while the first client still owes a receipt.
+        with socket.socket(socket.AF_UNIX) as slow:
+            slow.settimeout(5)
+            slow.connect(str(database.parent / "app.sock"))
+            frame = json.dumps(dict(thread="slow", tool="get_context", arguments=dict(topic="search"))).encode()
+            slow.sendall(len(frame).to_bytes(4, "big") + frame)
+            with slow.makefile("rb") as stream:
+                length = int.from_bytes(stream.read(4), "big")
+                assert json.loads(json.loads(stream.read(length))["text"]) == first
+                assert hook("independent", "X 検索") == first
+                assert not select.select([slow], [], [], 0)[0]
+        assert hook("slow", "X 検索") == first
+        for chat, prompt, scopes in [
+                ("combined", "実装してから別の担当にレビューしてもらって", {"common", "review", "implementation"}),
+                ("with-search", "X 検索してから修正して", {"common", "search", "implementation"}),
+                ("all", "X で検索して実装とレビュー", {"common", "search", "review", "implementation"})]:
+            items = hook(chat, prompt)["added"]
+            assert {row["scope"] for row in items if "memory" in row} == scopes
+            assert len(items) == len(scopes) + 1 and not hook(chat, prompt)
         assert hook("topic", "この変更、リリースして大丈夫？") == {
             "added": [dict(memory="review-preference", scope="review", ref="m3.1")]}
         assert [i["ref"] for i in hook("other-topic", "Codex でレビュー")["added"]] == ["m1.1", "m3.1", "s4.1"]
@@ -161,6 +193,10 @@ def exercise_hooks(env, database):
         db.execute("DELETE FROM library WHERE id=2")
         db.execute("UPDATE library SET version=2 WHERE id=4")
     with running(env):
+        disconnected("retry")
+        recovered = hook("retry", "X 検索")
+        assert recovered["removed"] == ["m2.1"] and recovered["changed"][0]["replaces"] == "s4.1"
+        assert not hook("retry", "X 検索")
         delta = hook("topic", "X で検索")
         assert delta["removed"] == ["m2.1"] and delta["changed"][0]["replaces"] == "s4.1"
         assert "added" not in delta
@@ -269,7 +305,12 @@ def exercise(root):
         assert invoke("A", "get_task", ta)["sessionID"] == session
         invoke("A", "finish_mock", ta)
         assert invoke("A", "get_task", ta)["messages"] == ["確認", "補足"]
-        invoke("A", "mark_read", ta)
+        version = invoke("A", "get_task", ta)["readVersion"]
+        invoke("A", "mark_read", ta, error=True)
+        invoke("A", "mark_read", dict(ta, readVersion="old"), error=True)
+        invoke("B", "mark_read", dict(ta, readVersion=version), error=True)
+        assert invoke("A", "get_task", ta)["unread"]
+        invoke("A", "mark_read", dict(ta, readVersion=version))
         assert not invoke("A", "get_task", ta)["unread"]
         assert invoke("B", "get_task", tb)["unread"]
         assert invoke("A", "append_task", note) == receipt

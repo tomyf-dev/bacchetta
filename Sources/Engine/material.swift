@@ -8,13 +8,40 @@ package struct Material: Codable, Equatable, Sendable {
     package let path: String
     package let content: String
     private static let invalid = Failure("資料を固定できません。許可フォルダ・相対パス・形式・容量・機密情報を確認してください。")
-    private static let secret = #"(?i)(?:-----BEGIN [^\n]*PRIVATE KEY|(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-|AKIA)[a-z0-9_-]{12,}|(?:password|passwd|private[_-]?key|api[_-]?key|secret|token|authorization|cookie)["']?\s*[:=]\s*["']?[^\s\"']{4,}|bearer\s+\S{6,}|://[^/\s]+:[^/\s]+@)"#
+    // Check recognizable credentials in every channel, including reviews and replies.
+    private static let credentialPattern = #"(?i)(?:-----BEGIN (?:[a-z0-9-]+ )*PRIVATE KEY|(?:gh[pousr]_|github_pat_|sk-(?:ant-)?|xox[baprs]-|AKIA|xai-)[a-z0-9_-]{12,}|(?:ya29\.|AIza)[\w-]{15,}|eyJ[\w-]{10,}\.[\w-]+\.[\w-]+|bearer\s+\S{6,}|://[^/\s]+:[^/\s]+@)"#
+    private static let assignment = try? NSRegularExpression(
+        pattern: #"(?i)(password|passwd|private[_-]?key|api[_-]?key|secret|token|authorization|cookie)["']?\s*(?::\s*\w+\??\s*(?==))?([:=])(?!=)\s*(?=("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+))"#)
+
+    private static func hasCredentialValue(_ text: String) -> Bool {
+        guard let assignment else { return true }
+        let source = text as NSString
+        for match in assignment.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let value = source.substring(with: match.range(at: 3))
+            // Declarations, argument labels and generated IDs are not credential literals.
+            // Quoted values and recognizable credentials never get these exceptions.
+            if !value.hasPrefix("\"") && !value.hasPrefix("'") {
+                let word = String(value.prefix { !",)]};".contains($0) })
+                if ["true", "false", "null"].contains(word) { continue }
+                if source.substring(with: match.range(at: 2)) == ":",
+                   ["UUID", "String", "String?", "UUID?", source.substring(with: match.range(at: 1))].contains(word) {
+                    continue
+                }
+                if value.hasPrefix("UUID()") || (value.hasPrefix("String(") && !value.contains("\"") && !value.contains("'")) { continue }
+                let start = match.range.location
+                if start >= 4, ["let ", "var "].contains(source.substring(with: NSRange(location: start - 4, length: 4))),
+                   word.range(of: #"^[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+$"#, options: .regularExpression) != nil { continue }
+            }
+            if value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).utf8.count >= 4 { return true }
+        }
+        return false
+    }
 
     static func validateText(_ text: String) throws {
         guard !text.unicodeScalars.contains(where: {
             ($0.value < 32 && ![9, 10, 13].contains($0.value)) || (0x202a...0x202e).contains($0.value)
                 || (0x2066...0x2069).contains($0.value)
-        }), text.range(of: secret, options: .regularExpression) == nil else {
+        }), text.range(of: credentialPattern, options: .regularExpression) == nil, !hasCredentialValue(text) else {
             throw Failure("機密情報らしき文字列または制御文字を含むため拒否しました。")
         }
     }
@@ -22,7 +49,7 @@ package struct Material: Codable, Equatable, Sendable {
     // Refuse sensitive code verbatim. Redacting a patch would silently change its meaning.
     static func validateShareable(_ text: String) throws {
         try validateText(text)
-        guard text.range(of: #"(?i)(?:/(?:users|home)/[^\s/]+|[\w.+-]+@[\w.-]+\.\w+|(?:xai-|ya29\.|AIza)[\w-]{15,}|eyJ[\w-]{10,}\.[\w-]+\.[\w-]+)"#,
+        guard text.range(of: #"(?i)(?:/(?:users|home)/[^\s/]+|(?<![\w.+-])[\w.+-]+@[\w.-]+\.\w+)"#,
                          options: .regularExpression) == nil else {
             throw Failure("メールアドレス、個人のパス、認証情報は保存できません。")
         }
@@ -105,6 +132,7 @@ package struct Material: Codable, Equatable, Sendable {
     }
 
     static func validatePath(_ path: String) throws {
+        try validateText(path)
         let components = path.components(separatedBy: "/")
         let suffix = (path as NSString).pathExtension.lowercased()
         let allowed = "md txt swift py rs go c cpp h hpp ts tsx js jsx css html java kt rb sql sh json yaml yml toml xml csv"
@@ -119,15 +147,18 @@ package struct Material: Codable, Equatable, Sendable {
         try validatePath(path)
         let fd = open(root + "/" + path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
         let data: Data?
+        let executable: Bool
         if fd < 0 {
             guard errno == ENOENT && kind == .diff else { throw invalid }
             data = nil
+            executable = false
         } else {
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? file.close() }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
                   info.st_size <= 131_072 else { throw invalid }
+            executable = info.st_mode & S_IXUSR != 0
             data = try file.read(upToCount: 131_073) ?? Data()
             guard data?.count == Int(info.st_size) else { throw invalid }
         }
@@ -154,7 +185,11 @@ package struct Material: Codable, Equatable, Sendable {
                        "-c", "core.untrackedCache=false"] + command, at: home, environment: env)
                 .collect(seconds: 2, allow: allow)
         }
-        func blob(_ args: [String], stage: Bool) throws -> String? {
+        struct Snapshot {
+            let mode: String
+            let text: String
+        }
+        func blob(_ args: [String], stage: Bool) throws -> Snapshot? {
             let entry = try git(args + ["--", path])
             if entry.isEmpty { return nil }
             let parts = try checkedWithoutNull(entry).components(separatedBy: "\t")
@@ -164,7 +199,7 @@ package struct Material: Codable, Equatable, Sendable {
                   stage ? meta[2] == "0" : meta[1] == "blob" else { throw invalid }
             let oid = meta[stage ? 1 : 2]
             guard [40, 64].contains(oid.count), oid.allSatisfy(\.isHexDigit) else { throw invalid }
-            return try checked(git(["cat-file", "blob", String(oid)]))
+            return try Snapshot(mode: String(meta[0]), text: checked(git(["cat-file", "blob", String(oid)])))
         }
         func checkedWithoutNull(_ entry: Data) throws -> String {
             guard entry.last == 0 else { throw invalid }
@@ -174,6 +209,10 @@ package struct Material: Codable, Equatable, Sendable {
         let hasHead = !(try git(["rev-parse", "--verify", "--quiet", "HEAD"], allow: [0, 1]).isEmpty)
         let base = hasHead ? try blob(["ls-tree", "-z", "HEAD"], stage: false) : nil
         let staged = try blob(["ls-files", "--stage", "-z"], stage: true)
+        // core.fileMode affects the working tree only. Preserve explicit index changes.
+        let tracksMode = try git(["config", "--bool", "--default", "true", "--get", "core.fileMode"]) == Data("true\n".utf8)
+        let mode = tracksMode ? (executable ? "100755" : "100644") : (staged?.mode ?? "100644")
+        let working = current.map { Snapshot(mode: mode, text: $0) }
         if base == nil && staged == nil {
             guard try git(["ls-files", "--others", "--exclude-standard", "-z", "--", path]) == Data((path + "\0").utf8) else { throw invalid }
         }
@@ -181,18 +220,26 @@ package struct Material: Codable, Equatable, Sendable {
         let temp = home + "/" + UUID().uuidString
         guard mkdir(temp, 0o700) == 0 else { throw invalid }
         defer { try? FileManager.default.removeItem(atPath: temp) }
-        func difference(_ before: String?, _ after: String?, _ title: String) throws -> String {
-            if before?.utf8.elementsEqual((after ?? "").utf8) == true && after != nil || before == nil && after == nil {
-                return ""
+        func difference(_ before: Snapshot?, _ after: Snapshot?, _ title: String) throws -> String {
+            var modes = ""
+            switch (before?.mode, after?.mode) {
+            case (let old?, let new?) where old != new: modes = "old mode \(old)\nnew mode \(new)\n"
+            case (nil, let new?): modes = "new file mode \(new)\n"
+            case (let old?, nil): modes = "deleted file mode \(old)\n"
+            default: break
             }
-            try Data((before ?? "").utf8).write(to: URL(fileURLWithPath: temp + "/a"))
-            try Data((after ?? "").utf8).write(to: URL(fileURLWithPath: temp + "/b"))
+            let old = Data((before?.text ?? "").utf8), new = Data((after?.text ?? "").utf8)
+            if old == new, (before == nil) == (after == nil) {
+                return modes.isEmpty ? "" : title + "\n" + modes
+            }
+            try old.write(to: URL(fileURLWithPath: temp + "/a"))
+            try new.write(to: URL(fileURLWithPath: temp + "/b"))
             let output = try Child("/usr/bin/diff", ["-u", "-L", before == nil ? "/dev/null" : "a/" + path,
                 "-L", after == nil ? "/dev/null" : "b/" + path, "a", "b"], at: temp, environment: env)
                 .collect(seconds: 2, allow: [0, 1])
-            return title + "\n" + (output.isEmpty ? (before == nil ? "空ファイル追加\n" : "空ファイル削除\n") : try checked(output))
+            return title + "\n" + modes + (output.isEmpty ? (before == nil ? "空ファイル追加\n" : "空ファイル削除\n") : try checked(output))
         }
-        let result = try difference(base, staged, "ステージ済み") + difference(staged, current, "未ステージ")
+        let result = try difference(base, staged, "ステージ済み") + difference(staged, working, "未ステージ")
         guard comparing || !result.isEmpty, result.utf8.count <= 131_072 else { throw invalid }
         return Material(kind: kind, path: path, content: result)
     }

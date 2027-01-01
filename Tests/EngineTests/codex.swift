@@ -362,7 +362,8 @@ struct CodexFixture: ReviewClient {
         #expect(first.sessionID != second.sessionID)
         #expect(store.respond(Call(thread: "b", tool: .append,
                                    arguments: ["key": "append", "id": first.id, "text": "追加"])).isError)
-        #expect(!store.respond(Call(thread: "a", tool: .read, arguments: ["id": first.id])).isError)
+        #expect(!store.respond(Call(thread: "a", tool: .read,
+                                    arguments: ["id": first.id, "readVersion": first.currentReadVersion])).isError)
         #expect(try store.job(second.id).unread)
         try store.configure(nil, for: .codex)
         #expect(throws: Failure.self) { try runner.approve(first, message: "追加") }

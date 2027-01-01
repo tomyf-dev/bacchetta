@@ -77,15 +77,21 @@ package struct SkillUse: Codable, Equatable, Sendable {
     package let ref: String
 }
 
-// All operations run under the store's lock. Writes and reads that advance
-// a chat's version list run in the same transaction as their checks.
+// Only version references are persisted. The CLI confirms a snapshot
+// after writing it, so a concurrent edit will be sent on the next request.
 struct Library {
     let db: Database
+
+    struct Offer {
+        let reply: Reply
+        let confirm: () throws -> Void
+    }
 
     private struct Shared: Codable, Equatable {
         var versions = [String: String]()
         var opened = Set<String>()
         var topic = "common"
+        var resetPending: Bool?
     }
 
     private static let changed = Failure("共通の設定が変わりました。get_context で差分を確認し、必要なスキルを read_skill で読み直してください。")
@@ -152,15 +158,21 @@ struct Library {
     }
 
     // A category is only a relevance hint. It cannot select or start an agent.
-    func context(_ call: Call) throws -> Reply {
+    func context(_ call: Call) throws -> Offer {
         let args = call.arguments
-        let prior = try shared(call.thread)
+        var prior = try shared(call.thread)
         let restore = args["restore"]
-        let reset = restore == "reset"
+        let reset = restore == "reset" || prior.resetPending == true
         let topic = args["topic"] ?? (reset ? prior.topic : "common")
         guard Set(args.keys).isSubset(of: ["topic", "restore"]),
-              (Scope(rawValue: topic) != nil || topic == "both"),
+              Tool.topics.contains(topic),
               [nil, "memory", "skills", "all", "reset"].contains(restore) else { throw Failure.invalid }
+        let topics = Set((topic == "both" ? "review,search" : topic).components(separatedBy: ","))
+        if reset && prior.resetPending != true && !prior.versions.isEmpty {
+            // If the compact/fork hook is interrupted, retry the reset on the next prompt.
+            prior.resetPending = true
+            try record(prior, for: call.thread)
+        }
         let catalog = try items()
         var next = reset ? Shared() : prior
         next.topic = topic
@@ -178,7 +190,7 @@ struct Library {
             let category: String
             switch item.content {
             case .memory(let scope, _):
-                guard scope == .common || scope.rawValue == topic || (topic == "both" && [.review, .search].contains(scope)) else { continue }
+                guard scope == .common || topics.contains(scope.rawValue) else { continue }
                 category = "memory"
             case .skill:
                 category = "skills"
@@ -204,18 +216,21 @@ struct Library {
                                     restored: restored.isEmpty ? nil : restored, removed: removed.isEmpty ? nil : removed.sorted(),
                                     reset: reset ? true : nil))
         guard reply.text.utf8.count <= 8192 else { throw Failure.storage }
-        if next != prior, !prior.versions.isEmpty || !next.versions.isEmpty { try record(next, for: call.thread) }
-        return reply
+        return Offer(reply: reply) {
+            if next != prior, !prior.versions.isEmpty || !next.versions.isEmpty { try record(next, for: call.thread) }
+        }
     }
 
-    func open(_ call: Call) throws -> Reply {
+    func open(_ call: Call) throws -> Offer {
         guard call.arguments.count == 1, let ref = call.arguments["ref"] else { throw Failure.invalid }
         var state = try shared(call.thread)
         guard let item = try items().first(where: { $0.ref == ref }), case .skill(let skill) = item.content,
-              state.versions[item.key] == ref else { throw Self.changed }
-        if state.opened.insert(ref).inserted { try record(state, for: call.thread) }
-        return try Reply(["ref": ref, "name": skill.name, "purpose": skill.purpose,
-                          "requires": skill.requires, "steps": skill.steps, "result": skill.result])
+              state.resetPending != true, state.versions[item.key] == ref else { throw Self.changed }
+        let reply = try Reply(["ref": ref, "name": skill.name, "purpose": skill.purpose,
+                               "requires": skill.requires, "steps": skill.steps, "result": skill.result])
+        return Offer(reply: reply) {
+            if state.opened.insert(ref).inserted { try record(state, for: call.thread) }
+        }
     }
 
     func selected(_ call: Call, number: Int) throws -> SkillUse? {
@@ -223,7 +238,7 @@ struct Library {
         let ref = call.arguments["skill"]
         if state.versions.isEmpty && ref == nil { return nil } // Direct requests still work without hooks.
         let catalog = try items()
-        guard Set(state.versions.values).isSubset(of: catalog.map(\.ref)) else { throw Self.changed }
+        guard state.resetPending != true, Set(state.versions.values).isSubset(of: catalog.map(\.ref)) else { throw Self.changed }
         guard let ref else { return nil }
         guard state.opened.contains(ref), let item = catalog.first(where: { $0.ref == ref }),
               case .skill(let skill) = item.content else { throw Self.changed }

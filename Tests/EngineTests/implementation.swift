@@ -154,7 +154,7 @@ import Testing
         let done = try finish()
         try runner.runTest(done)
         let tested = try wait(done, forTest: true)
-        #expect(tested.review?.latestWork?.testState == .passed)
+        #expect(tested.review?.latestWork?.testState == .finished)
         #expect(call(.detail, ["id": done.id]).text.contains("終了コード 0"))
         #expect(throws: Failure.self) { try store.apply(done) }
         #expect(!exists("extra.txt"))
@@ -168,6 +168,24 @@ import Testing
         #expect(try read("lib/book.py") == original)
     }
 
+    @Test func viewingTheProposalCannotMarkALaterTestResultRead() throws {
+        let done = try finish()
+        let reply = call(.detail, ["id": done.id])
+        let object = try #require(JSONSerialization.jsonObject(with: Data(reply.text.utf8)) as? Object)
+        let seen = try #require(object["readVersion"] as? String)
+        #expect(done.unread && seen == done.currentReadVersion)
+        try runner.runTest(done)
+        let tested = try wait(done, forTest: true)
+        #expect(tested.unread && tested.currentReadVersion != seen)
+        #expect(call(.read, ["id": done.id, "readVersion": seen]).isError)
+        #expect(throws: Failure.self) { try store.local(tool: .read, id: done.id, readVersion: seen) }
+        #expect(try store.job(done.id).unread)
+        let current = ["id": done.id, "readVersion": tested.currentReadVersion]
+        #expect(!call(.read, current).isError)
+        #expect(!call(.read, current).isError)
+        #expect(try !store.job(done.id).unread)
+    }
+
     @Test func swiftTestUsesSelectedCopyOnly() throws {
         try write("lib/add.swift", "func add(_ a: Int, _ b: Int) -> Int { a - b }\n")
         try write("check.swift", "precondition(add(3, 4) == 7)\n")
@@ -176,7 +194,7 @@ import Testing
         let done = try finish(start(request.merging(["targets": "lib/add.swift", "test": "check.swift"]) { $1 }))
         try runner.runTest(done)
         let tested = try wait(done, forTest: true)
-        #expect(tested.review?.latestWork?.testState == .passed)
+        #expect(tested.review?.latestWork?.testState == .finished)
         #expect(try read("lib/add.swift").contains("a - b"))
     }
 
@@ -395,8 +413,30 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: home + "/work"))
     }
 
-    @Test func escapedPrivateTextIsRejectedBeforeSavingTheAnswer() throws {
-        let raw = #"{"summary":"ok","edits":[{"path":"extra.txt","find":"","replace":"private\u0040example.invalid"}],"unverified":[]}"#
+    @Test func decoratorAtStartOfLineIsNotAnEmailInTheEncodedResponse() throws {
+        let code = "\n@app.route('/hello')\ndef greet(): return \"x:y\"\n"
+        try proposal([["path": "lib/book.py", "find": "# local edit", "replace": code]])
+        let job = try finish()
+        #expect(job.review?.latestWork?.diff.contains("+@app.route") == true)
+        #expect(try read("lib/book.py") == original)
+    }
+
+    @Test func checkAssembledResultEvenWhenTheEditsAreHarmless() throws {
+        try write("lib/book.py", "private_SEP_example.invalid")
+        try proposal([["path": "lib/book.py", "find": "_SEP_", "replace": "@"]])
+        let job = try start()
+        try runner.approve(job)
+        let held = try wait(job)
+        #expect(held.status == .held && held.review?.turns.first?.answer == nil)
+        #expect(held.review?.latestWork == nil)
+    }
+
+    @Test(arguments: [
+        #"{"summary":"ok","edits":[{"path":"extra.txt","find":"","replace":"private\u0040example.invalid"}],"unverified":[]}"#,
+        #"{"summary":"private\u0040example.invalid","summary":"ok","edits":[],"unverified":[]}"#,
+        #"{"summary":"ok","edits":[{"path":"extra.txt","find":"","replace":"first","replace":"second"}],"unverified":[]}"#
+    ])
+    func escapedOrAmbiguousPrivateTextIsRejectedBeforeSavingTheAnswer(_ raw: String) throws {
         try write("proposal", raw, at: home)
         let job = try start()
         try runner.approve(job)
@@ -431,4 +471,88 @@ import Testing
         #expect(stopped.review?.latestWork?.requested == false)
         #expect(try read("lib/book.py") == original && !exists("extra.txt"))
     }
+
+    @Test func uncalledTestFunctionIsNotReportedAsSuccess() throws {
+        let function = "def test_title():\n    assert False\n"
+        try write("test.py", function)
+        let done = try finish()
+        #expect(done.review?.latestWork?.testState == .unrun)
+        try runner.runTest(done)
+        let uncalled = try #require(wait(done, forTest: true).review?.latestWork)
+        #expect(uncalled.testState == .finished && uncalled.testDetail.contains("件数は確認していません"))
+        let reply = call(.detail, ["id": done.id]).text
+        #expect(reply.contains("正常終了・件数不明") && !reply.contains("成功"))
+        try write("test.py", function + "test_title()\n")
+        let next = try finish(start(request.merging(["key": "called"]) { $1 }))
+        try runner.runTest(next)
+        #expect(try wait(next, forTest: true).review?.latestWork?.testState == .failed)
+    }
+
+    @Test func savedPassIsReadAsNormalExitOnly() throws {
+        #expect(try JSONDecoder().decode([TestState].self, from: Data(#"["成功","失敗","未実施"]"#.utf8))
+                == [.finished, .failed, .unrun])
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode([TestState].self, from: Data(#"["不正"]"#.utf8)) }
+    }
+
+    @Test func warningIsSavedBeforeExchangeAndRemovedAfterCleanRollback() throws {
+        let done = try finish()
+        #expect(!call(.apply, try confirm(done)).isError)
+        let shown = try store.job(done.id)
+        let other = try Store(paths)
+        for stage in 0...2 {
+            var observed = false
+            #expect(throws: Failure.self) {
+                try store.apply(shown) { i in
+                    guard i == stage else { return }
+                    observed = true
+                    let marked = try other.job(shown.id)
+                    #expect(marked.review?.latestWork?.label == "要確認" && marked.review?.readyToApply == false)
+                    #expect((try? other.apply(marked)) == nil)
+                    throw Failure("模擬の失敗")
+                }
+            }
+            let restored = try store.job(shown.id)
+            #expect(observed && restored.review?.latestWork == shown.review?.latestWork)
+            #expect(restored.unread == shown.unread)
+            #expect(try read("lib/book.py") == original && !exists("extra.txt"))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: root + "/lib") == ["book.py"])
+        }
+        try store.apply(shown)
+        let applied = try #require(store.job(shown.id).review?.latestWork)
+        #expect(applied.applied && applied.warning == nil)
+    }
+
+#if compiler(>=6.3)
+    // Kill a separate process for real: before any exchange, after one file, and after every file.
+    @Test(arguments: 0...2) func killedApplyNeedsReviewAfterReopen(_ stage: Int) async throws {
+        let done = try finish()
+        #expect(!call(.apply, try confirm(done)).isError)
+        await #expect(processExitsWith: .signal(SIGKILL)) { [home = home as String, id = done.id as String, stage = stage as Int] in
+            let store = try Store(Paths(directory: home))
+            try store.apply(store.job(id)) {
+                guard $0 == stage else { return }
+                kill(getpid(), SIGKILL)
+                // Another thread can take the signal. Do not run on until the process is gone.
+                while true { sleep(1) }
+            }
+        }
+        let changed = (try read("lib/book.py"), exists("extra.txt"))
+        #expect(changed.0 == (stage > 0 ? replacement : original))
+        #expect(changed.1 == (stage > 1))
+        let reopened = try Store(paths)
+        let job = try reopened.job(done.id)
+        let result = try #require(job.review?.latestWork)
+        #expect(result.label == "要確認" && !result.applied && !result.requested && result.conflicts.isEmpty)
+        #expect(job.status == .completed && job.unread && job.review?.readyToApply == false)
+        #expect(throws: Failure.self) { try reopened.apply(job) }
+        #expect(throws: Failure.self) { try runner.runTest(job) }
+        #expect(call(.apply, try confirm(job, key: "again")).isError)
+        #expect(call(.append, ["id": job.id, "key": "more", "text": "追記"]).isError)
+        #expect(try read("lib/book.py") == changed.0 && exists("extra.txt") == changed.1)
+        // The original bytes of a replaced file stay beside it.
+        let kept = try FileManager.default.contentsOfDirectory(atPath: root + "/lib").filter { $0.hasPrefix(".bacchetta-") }
+        #expect(kept.count == 1)
+        if stage > 0, let name = kept.first { #expect(try read("lib/" + name) == original) }
+    }
+#endif
 }

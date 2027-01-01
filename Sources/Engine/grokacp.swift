@@ -101,10 +101,33 @@ extension ACP {
               let models = result["models"] as? Object, models["currentModelId"] as? String == account.model.rawValue
         else { throw Channel.mismatch }
         try Self.xOptions(result["configOptions"] as? [Object], account)
-        let sent = review.turns.filter { ![.pending, .discarded].contains($0.delivery) }
-        guard id == nil || !previous.isEmpty, previous.count == sent.count,
-              zip(previous, sent).allSatisfy({ $0.utf8.elementsEqual($1.text.utf8) }) else { throw Channel.mismatch }
+        try Self.verifyXHistory(previous, against: review, resuming: id != nil)
         return Channel(child: child, session: current, registration: account, acp: self, instruction: review.instruction)
+    }
+
+    static func verifyXHistory(_ previous: [String], against review: Review, resuming: Bool) throws {
+        let sent = review.turns.filter { ![.pending, .discarded].contains($0.delivery) }
+        guard resuming else {
+            guard previous.isEmpty, sent.isEmpty else { throw Channel.mismatch }
+            return
+        }
+        guard !previous.isEmpty, previous.count <= sent.count else { throw Channel.mismatch }
+        // Require exact order and UTF-8 bytes for all confirmed turns; allow
+        // omission only for unconfirmed (.unknown) turns, and reject ambiguity.
+        var ways = Array(repeating: 0, count: previous.count + 1)
+        ways[0] = 1
+        for turn in sent {
+            let optional = turn.delivery == .unknown && turn.answer == nil && turn.search == nil
+            var next = Array(repeating: 0, count: previous.count + 1)
+            for j in 0...previous.count where ways[j] > 0 {
+                if optional { next[j] = min(2, next[j] + ways[j]) }
+                if j < previous.count, previous[j].utf8.elementsEqual(turn.text.utf8) {
+                    next[j + 1] = min(2, next[j + 1] + ways[j])
+                }
+            }
+            ways = next
+        }
+        guard ways[previous.count] == 1 else { throw Channel.mismatch }
     }
 
     struct Search {

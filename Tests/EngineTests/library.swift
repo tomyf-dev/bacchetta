@@ -204,6 +204,55 @@ final class LibraryTests {
         #expect(!FileManager.default.fileExists(atPath: store.home + "/calls"))
     }
 
+    @Test func interruptedSharingDoesNotConsumeUpdatesOrOpenSkills() throws {
+        try setup()
+        let request = Call(thread: "A", tool: .context, arguments: ["topic": "review"])
+        #expect(throws: Failure.self) {
+            try store.share(request) { reply in
+                #expect(reply.text.contains("m3.1"))
+                throw Failure.offline
+            }
+        }
+        #expect(send("A", .skill, ["ref": "s4.1"]).isError)
+        #expect(sync("review").contains("m3.1"))
+        let open = Call(thread: "A", tool: .skill, arguments: ["ref": "s4.1"])
+        #expect(throws: Failure.self) { try store.share(open) { _ in throw Failure.offline } }
+        let task = ["key": "task", "agent": "mock", "text": "確認", "skill": "s4.1"]
+        #expect(send("A", .create, task).isError)
+        #expect(!store.respond(open).isError)
+        try store.delete(store.libraryItems()[2])
+        #expect(throws: Failure.self) {
+            try store.share(request) { reply in
+                #expect(reply.text.contains("removed"))
+                throw Failure.offline
+            }
+        }
+        store = try Store(paths)
+        #expect(send("A", .create, task).isError)
+        #expect(sync("common").contains("m3.1"))
+        #expect(sync("review") == "{}")
+        #expect(!send("A", .create, task).isError)
+        let reset = Call(thread: "A", tool: .context, arguments: ["restore": "reset"])
+        #expect(throws: Failure.self) { try store.share(reset) { _ in throw Failure.offline } }
+        store = try Store(paths)
+        #expect(store.respond(open).isError)
+        let retried = sync("search")
+        #expect(retried.contains("reset") && retried.contains("m1.1") && retried.contains("m2.1"))
+        #expect(!store.respond(open).isError)
+    }
+
+    @Test func confirmOnlyTheDeliveredSnapshot() throws {
+        try setup()
+        let call = Call(thread: "A", tool: .context, arguments: ["topic": "review,implementation"])
+        try store.share(call) { reply in
+            #expect(reply.text.contains("m3.1"))
+            try store.save(.memory(scope: .review, text: "最新版"), replacing: store.libraryItems()[2])
+        }
+        let delta = sync("review")
+        #expect(delta.contains("m3.1") && delta.contains("m3.2") && delta.contains("最新版"))
+        #expect(sync("review") == "{}")
+    }
+
     @Test func validationAndRollback() throws {
         #expect(send("", .context, ["topic": "search"]).isError)
         #expect(send("A", .context, ["topic": "hidden"]).isError)

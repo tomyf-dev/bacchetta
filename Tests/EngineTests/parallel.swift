@@ -285,7 +285,7 @@ final class ParallelTests {
         let claude = try wait(c) { $0.status == .completed }
         #expect(claude.review?.turns.last?.delivery == .reflected)
         #expect(claude.unread && claude.messages == ["wait", "旧形式だけ確認"])
-        #expect(!send(.read, ["id": c.id]).isError)
+        #expect(!send(.read, ["id": c.id, "readVersion": claude.currentReadVersion]).isError)
         #expect(try !store.job(c.id).unread)
         #expect(try store.job(g.id).unread)
     }

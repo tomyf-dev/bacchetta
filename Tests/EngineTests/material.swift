@@ -3,6 +3,20 @@ import Bridge
 import Foundation
 import Testing
 
+@Test func distinguishCodeFromCredentialValues() throws {
+    for code in ["let token = UUID()", "let token: UUID = UUID()", "private let token: String",
+                 "let token = shown.attempt ?? UUID()", "prepare(job, token: token)",
+                 #"["refreshToken": false]"#, "\n@app.route('/home')"] {
+        try Material.validateShareable(code)
+    }
+    let sample = String(repeating: "0", count: 25)
+    for text in ["password=" + sample, "let token: String = \"" + sample + "\"",
+                 #"{"refreshToken":false,"password":"\#(sample)"}"#, "Bearer " + sample,
+                 "AIza" + sample, "eyJ" + sample + "." + sample + "." + sample] {
+        #expect(throws: Failure.self) { try Material.validateText(text) }
+    }
+}
+
 @Test func snapshotsAndGitSafety() throws {
     let directory = "/private/tmp/" + UUID().uuidString
     let root = directory + "/project"
@@ -28,6 +42,23 @@ import Testing
     try write("a.txt", "original @")
     try git("add", "a.txt")
     try git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+    try git("config", "core.fileMode", "true")
+    try git("update-index", "--chmod=+x", "a.txt")
+    func capturedDiff() throws -> String {
+        try #require(Material.capture(["diff": "a.txt"], root: root, home: home).first?.content)
+    }
+    let stagedMode = "ステージ済み\nold mode 100644\nnew mode 100755\n"
+    let unstagedMode = "未ステージ\nold mode 100755\nnew mode 100644\n"
+    #expect(try capturedDiff() == stagedMode + unstagedMode)
+    try write("a.txt", "edited")
+    let mixed = try capturedDiff()
+    #expect(mixed.hasPrefix(stagedMode + unstagedMode) && mixed.contains("+edited"))
+    try git("config", "core.fileMode", "false")
+    let ignoredMode = try capturedDiff()
+    #expect(ignoredMode.hasPrefix(stagedMode + "未ステージ\n---") && ignoredMode.contains("+edited"))
+    try git("update-index", "--chmod=-x", "a.txt")
+    try git("config", "core.fileMode", "true")
+    try write("a.txt", "original @")
     let linked = directory + "/linked"
     try git("worktree", "add", "--detach", "-q", linked)
     try Data("linked change".utf8).write(to: URL(fileURLWithPath: linked + "/a.txt"))
@@ -64,6 +95,21 @@ import Testing
     let second = Registration(login: Login(binary: "/test/agy", email: "agy@example.invalid",
         organization: "g1-pro-tier", plan: "Google AI Pro"), model: .neon, effort: "high", root: root)
     try store.configure(second, for: .agy)
+    for prefix in ["xai-", "ya29."] {
+        let value = prefix + String(repeating: "0", count: 24)
+        try write("private.txt", value)
+        try write("a.txt", value)
+        for (tool, fields) in [(Tool.create, ["agent": "claude", "text": value]),
+                               (.pair, ["text": "確認", "files": "private.txt"]),
+                               (.create, ["agent": "claude", "text": "確認", "diff": "a.txt"]),
+                               (.append, ["id": id, "text": value])] {
+            let args = fields.merging(["key": UUID().uuidString]) { $1 }
+            #expect(store.respond(Call(thread: "A", tool: tool, arguments: args)).isError)
+        }
+        #expect(try Store(paths).entries().count == 1)
+        #expect(try store.job(id).review?.pending?.prompt == frozen.prompt)
+    }
+    try write("a.txt", "current @MainActor @ ＠")
     var shared = args
     shared["agent"] = nil
     shared["key"] = "both"
@@ -117,7 +163,9 @@ import Testing
     let store = try Store(paths)
     #expect(try store.account() == nil)
     #expect(try store.entries().first?.task.title == "旧依頼")
+    #expect(try store.job(id).currentReadVersion == "0")
     _ = try store.local(tool: .finish, id: id)
+    #expect(throws: Failure.self) { try store.local(tool: .read, id: id, readVersion: "0") }
     #expect(try store.job(id).sessionID == "test")
     #expect(try store.job(id).result?.contains("旧依頼") == true)
 }

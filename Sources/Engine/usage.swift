@@ -229,15 +229,17 @@ package struct Usage: Sendable {
         }) else { throw Failure("通常枠の利用可否を確認できません。") }
     }
 
-    mutating func supplement(_ event: Object) throws {
+    // A failed refresh may have cleared the cached report during generation.
+    // The decision to stop must still be made for every incoming event.
+    static func applyRateLimit(_ event: Object, to report: inout Usage?) throws {
         guard let info = event["rate_limit_info"] as? Object else { return }
         guard !flag(info["isUsingOverage"], is: true), info["status"] as? String != "rejected" else {
             throw Failure("通常枠の上限通知を受けました。利用枠を確認してください。")
         }
         guard let at = info["resetsAt"] as? Double, let kind = info["rateLimitType"] as? String else { return }
         let target = ["five_hour": "session", "seven_day": "weekly_all"][kind]
-        if let i = limits.firstIndex(where: { $0.kind == target }) {
-            limits[i].reset = Date(timeIntervalSince1970: at)
+        if let i = report?.limits.firstIndex(where: { $0.kind == target }) {
+            report?.limits[i].reset = Date(timeIntervalSince1970: at)
         }
     }
 }
