@@ -4,6 +4,8 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import plistlib
+import shlex
 import select
 import socket
 import sqlite3
@@ -171,6 +173,35 @@ def exercise_hooks(env, database):
         assert call(env, "no-hook", "get_context", dict(topic="review"))["added"]
         assert call(env, "no-hook", "create_task", dict(agent="claude", key="plain", text="確認"))["id"]
         assert not call(env, "no-hook", "get_context", dict(topic="review"))
+
+
+def exercise_settings(root):
+    # No app or database is needed to print settings. Test quoting across TOML, JSON and the shell.
+    home = root / "test ' \" $HOME \\ data"
+    env = dict(HOME=str(root), BACCHETTA_HOME=str(home), PATH="/usr/bin:/bin")
+    info = plistlib.loads((APP / "Info.plist").read_bytes())
+
+    def output(*args):
+        return subprocess.check_output([CLI, *args], env=env, text=True, timeout=5).strip()
+
+    assert output("--version") == info["CFBundleShortVersionString"]
+    table, command, variables = output("config", "mcp").splitlines()
+    assert table == "[mcp_servers.bacchetta]"
+    helper = Path(json.loads(command.removeprefix("command = ")))
+    assert helper.is_absolute() and helper.samefile(CLI)
+    if "BacchettaOptApp" in info:
+        assert helper == Path(info["BacchettaOptApp"]) / "Contents/Helpers/bacchetta"
+    assert json.loads(variables.removeprefix("env = { BACCHETTA_HOME = ").removesuffix(" }")) == str(home)
+    events = json.loads(output("config", "hooks"))["hooks"]
+    assert set(events) == {"UserPromptSubmit", "SessionStart"}
+    for groups in events.values():
+        action = groups[0]["hooks"][0]["command"]
+        assert shlex.split(action) == ["/usr/bin/env", f"BACCHETTA_HOME={home}", str(helper), "hook"]
+    for bad in ("relative", str(home) + "\nnext"):
+        result = subprocess.run([CLI, "config", "mcp"], env=dict(env, BACCHETTA_HOME=bad),
+                                capture_output=True, timeout=5)
+        assert result.returncode and not result.stdout
+    assert not home.exists() and not (root / ".codex").exists()
 
 
 def exercise(root):
@@ -479,6 +510,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions required")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+        exercise_settings(Path(folder))
         exercise(Path(folder))
     assert not Path(folder).exists()
-    print("OK: stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries, hooks, skills, implementation approvals")
+    print("OK: settings, stdio, socket, permissions, isolation, paired reviews, Codex isolation, X search approval, replay, restart, no automatic retries, hooks, skills, implementation approvals")

@@ -6,7 +6,30 @@ Grok には公開 X 投稿の検索を頼めます。検索結果は原投稿と
 
 実装も明示して頼めます。作業コピーで差分やテスト結果を確認し、元のファイルに反映するかを別に決めます。
 
-[仕様書](docs/specification.md) の段階7です。登録は各種類につき1アカウント。初回はすべて未登録です。ローカルの模擬担当 `mock` も使えます。
+初回は全員未登録です。登録は各種類につき1アカウントで、普段の Codex を依頼先に登録する必要はありません。アカウントがなくても、模擬担当 `mock` でタスクのやり取りを試せます。[仕様書](docs/specification.md)
+
+## Homebrew で導入する
+
+macOS 14 以降と、Swift 6 を含む Xcode または Command Line Tools が必要です。Bacchetta は Mac 上でソースからビルドされます。
+
+**配布開始前は下の「ビルドと試験」を使ってください。** 以下のコマンドは、リリース用アーカイブの公開と既定ブランチへの Formula の反映後に使えます。
+
+初回は[本体リポジトリを Tap として登録](https://docs.brew.sh/Taps)し、最新リリースをインストールします。
+
+```sh
+brew tap tomyf-dev/bacchetta https://github.com/tomyf-dev/bacchetta.git && brew install tomyf-dev/bacchetta/bacchetta
+open "$(brew --prefix)/opt/bacchetta/libexec/Bacchetta.app"
+```
+
+メニューバーの「Codex 連携」で「MCP 設定をコピー」を選びます。設定には同梱 CLI への絶対パスが入ります。開発版から切り替える場合は、以前のアプリを終了し、MCP と使用中のフックを Homebrew 版からコピーし直してください。
+
+### 更新
+
+```sh
+brew upgrade tomyf-dev/bacchetta/bacchetta
+```
+
+起動中の本体はそのまま作業を続けます。作業が終わったらメニューから終了し、上の `open` コマンドで開き直します。連携設定は [Homebrew の opt パス](https://docs.brew.sh/Formula-Cookbook)を使うため、同じ場所での更新ならコピーし直す必要はありません。履歴と登録は `~/.bacchetta/` に残ります。
 
 ## ビルドと試験
 
@@ -23,24 +46,21 @@ sh scripts/bundle.sh
 
 ## Codex から試す
 
-通常はアプリを開くと `~/.bacchetta/` に保存します。初回の検証には、次のように専用の保存先を作り、このターミナルを開いたままにしてください。
+通常の保存先は `~/.bacchetta/` です。ビルドしたアプリを一時的な保存先で試すには、次のコマンドを実行してターミナルを開いたままにします。
 
 ```sh
 app="$PWD/.build/Bacchetta.app"
 lab=$(mktemp -d /private/tmp/bacchetta.XXXXXXXX)
-printf 'command = "%s/Contents/Helpers/bacchetta"\nenv = { BACCHETTA_HOME = "%s" }\n' "$app" "$lab"
 BACCHETTA_HOME="$lab" "$app/Contents/MacOS/BacchettaMenu"
 ```
 
-自分で管理する空の検証用プロジェクトだけを使います。[Codex の MCP 設定](https://developers.openai.com/codex/mcp/)に従い、信頼済みのプロジェクト直下の `.codex/config.toml` に次の表を追加します。下の2行は上のコマンドが表示した値に置き換えてください。通常の保存先を使う場合は `env` 行を省きます。自動登録はありません。
+1. 「Codex 連携」から「MCP 設定をコピー」を選びます。設定にはこの Mac のパスが入るため、Git に含めないでください。
+2. [Codex の MCP 設定](https://developers.openai.com/codex/mcp/)に従い、信頼できる検証用プロジェクトの `.codex/config.toml` に追加します。`[mcp_servers.bacchetta]` がすでにあればその部分だけを置き換えます。全プロジェクトで使う場合は個人の `config.toml` に設定できます。
+3. 設定を読み直し、新しいチャットで「Bacchetta の mock に『動作確認』を頼み、終わったら結果を教えて」と依頼します。Codex がツールの利用を確認したら、依頼内容を確認して許可します。模擬担当は外部に送信しません。元の Codex のチャットには通常のモデル利用が発生します。
 
-```toml
-[mcp_servers.bacchetta]
-command = "<アプリの絶対パス>/Contents/Helpers/bacchetta"
-env = { BACCHETTA_HOME = "<専用の保存先>" }
-```
+Codex 側のツール利用許可と、Bacchetta 側で実際の担当に送る承認は別です。Codex が許可を求められない設定では、ツールの呼び出し自体が拒否される場合があります。
 
-設定を読み直して新しいチャットを開きます。実際の Codex では通常のモデル利用が発生します。
+同梱 CLI の `--version` で版を、`config mcp` と `config hooks` で連携設定を表示できます。本体と同じ保存先を指定します。設定の表示だけではデータベースの作成も Codex の設定変更も行いません。
 
 ## メモリとスキル
 
@@ -54,7 +74,7 @@ env = { BACCHETTA_HOME = "<専用の保存先>" }
 
 ### 入力時に好みを渡す
 
-1. 上の MCP 設定と同じ本体を開き、「メモリとスキル」から「フック設定をコピー」を選びます。コピー内容には Mac 上のパスが入ります。公開リポジトリに含めないでください。
+1. 上の MCP 設定と同じ本体を開き、「Codex 連携」から「フック設定をコピー」を選びます。コピー内容には Mac 上のパスが入ります。公開リポジトリに含めないでください。
 2. [Codex のフック設定](https://developers.openai.com/codex/hooks/)に従い、`$CODEX_HOME/hooks.json`（通常は `~/.codex/hooks.json`）に追加します。検証用の信頼済みプロジェクトに限定する場合は、その直下の `.codex/hooks.json` にだけ追加します。既存ファイルでは `hooks` 内の各イベントの配列に追記し、ほかの設定を残します。
 3. Codex で設定を読み直し、`UserPromptSubmit` と `SessionStart` のコマンド、保存先、実行ファイルが意図どおりかを確認して承認します。アプリの移動や保存先の変更時は、両方の設定を更新してください。Bacchetta は設定ファイルの書き換えや承認を行いません。
 
@@ -170,4 +190,17 @@ Bacchetta が Grok に渡すのは検索用の固定指示と確認した条件�
 - 各 `tools/call` の `params._meta.threadId` が必須です。ID と依頼キーは Codex が扱います。別チャット・分岐先からの操作は拒否します。同じキー・同じ内容の再送は元の受付を返し、内容変更は拒否します。
 - 保存先は本人専用の短い絶対パスです。ディレクトリ 0700、DB とソケット 0600。回答中の既知のメールやパスは保存・返却前に伏せます。実装ではコードの書き換えを避けるため、検出した変更案全体を保留します。表記が変わった情報などは検出できないことがあります。SQLite は平文で、公式 CLI は会話再開用の履歴を自身の保存先にも作ります。同じ macOS ユーザーの別プロセスによるなりすましは防げません。秘密は入力せず、信頼できる連携元だけを使います。
 
-連携解除時は追加した MCP とフックの設定だけを削除して設定を読み直し、メニューから終了します。履歴は残ります。不要な検証用フォルダは終了後に場所を確認して削除してください。
+連携解除時は追加した MCP とフックの設定だけを削除して設定を読み直し、メニューから終了します。履歴は残ります。Homebrew 版は `brew uninstall tomyf-dev/bacchetta/bacchetta` で削除できます。不要な検証用フォルダは終了後に場所を確認して削除してください。
+
+## 配布用ソースを作る
+
+保守者は Git の作業ツリーで `scripts/info.plist` の版とビルド番号、`Sources/Bridge/installation.swift` の版を更新します。ビルドと試験を済ませ、配布対象の変更を確認してステージしてから実行します。
+
+```sh
+/usr/bin/python3 -I -B scripts/release.py --update-formula
+/usr/bin/python3 -I -B scripts/release.py
+```
+
+1行目は Git のインデックスから `.build/bacchetta-<版>.tar.gz` を作り、`Formula/bacchetta.rb` の URL と SHA-256 を更新します。対象はライセンス、Swift パッケージと試験、ビルド用スクリプト、Info.plist、結合試験です。2行目は同じ入力から再生成し、Formula と照合します。どちらも公開操作は行いません。
+
+公開する際は、対応する `v<版>` の GitHub Release に生成したファイルをそのまま添付し、ダウンロードしたファイルの SHA-256 を照合してから Formula を既定ブランチに反映します。GitHub が自動生成するソースアーカイブとは内容が異なります。

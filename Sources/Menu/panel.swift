@@ -1,3 +1,4 @@
+import Bridge
 import Engine
 import SwiftUI
 
@@ -23,7 +24,10 @@ struct Panel: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                if model.showingLibrary {
+                if model.showingConnection {
+                    Button { model.showingConnection = false } label: { Label("一覧", systemImage: "chevron.left") }
+                    Text("Codex 連携").bold()
+                } else if model.showingLibrary {
                     Button {
                         if model.library.editing { model.library.load() }
                         else { model.showingLibrary = false }
@@ -44,7 +48,14 @@ struct Panel: View {
                 Text("進行中 \(model.active)　未読 \(model.unread)").monospacedDigit()
             }
             if let problem = model.problem { Text(problem).foregroundStyle(.red) }
-            if model.showingLibrary {
+            if let installed = model.installedVersion, installed != Installation.version {
+                Label("起動中は v\(Installation.version) です。作業完了後に開き直すと v\(installed) が起動します。",
+                      systemImage: "arrow.clockwise").font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if model.showingConnection {
+                ConnectionPanel(model: model)
+            } else if model.showingLibrary {
                 LibraryPanel(editor: model.library)
             } else if model.settings {
                 AccountPanel(model: model)
@@ -65,7 +76,10 @@ struct Panel: View {
                 if rows.isEmpty {
                     ContentUnavailableView(model.filter == .all ? "依頼はまだありません" : "該当する依頼はありません",
                                            systemImage: "tray",
-                                           description: Text("Codex から Bacchetta にレビューや実装、X 検索を依頼してください。"))
+                                           description: Text(model.registrations.isEmpty
+                                               ? "「Codex 連携」で接続を設定し、依頼したい担当を登録してください。"
+                                               : "Codex からレビューや実装、X 検索を依頼できます。"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 6) {
@@ -95,7 +109,9 @@ struct Panel: View {
             }
             Divider()
             HStack {
-                if model.showingLibrary {
+                if model.showingConnection {
+                    Text("Bacchetta v\(Installation.version)").foregroundStyle(.secondary)
+                } else if model.showingLibrary {
                     Text("全プロジェクト共通 · この Mac に保存").foregroundStyle(.secondary)
                 } else if !model.settings && model.selected == nil {
                     Button {
@@ -103,6 +119,14 @@ struct Panel: View {
                         model.showingLibrary = true
                     } label: {
                         Label("メモリとスキル", systemImage: "books.vertical")
+                    }.controlSize(.small)
+                    Button {
+                        model.checkVersion()
+                        model.copiedSetting = nil
+                        model.connectionError = nil
+                        model.showingConnection = true
+                    } label: {
+                        Label("Codex 連携", systemImage: "link")
                     }.controlSize(.small)
                 } else {
                     Text("依頼は担当ごとに確認して送信").foregroundStyle(.secondary)
@@ -113,7 +137,7 @@ struct Panel: View {
         }
         .padding(16)
         .frame(width: 460, height: 610)
-        .onAppear { model.refresh() }
+        .onAppear { model.refresh(); model.checkVersion() }
     }
 
     private func heading(_ entry: Entry, _ status: Phase, _ unread: Bool) -> some View {

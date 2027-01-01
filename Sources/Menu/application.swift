@@ -60,6 +60,11 @@ final class MenuModel {
     var working = false
     var settings = false
     var showingLibrary = false
+    var showingConnection = false
+    var copiedSetting: Installation.Setting?
+    var connectionError: String?
+    let installation: Installation?
+    var installedVersion: String?
     @ObservationIgnored lazy var library = LibraryEditor(store: store)
     var removing = false
     var cancelling = false
@@ -105,7 +110,15 @@ final class MenuModel {
     var unread: Int { entries.filter(\.task.unread).count }
     var active: Int { entries.filter { ![.completed, .cancelled].contains($0.task.status) || $0.task.waiting == true }.count }
 
-    init(store: Store) { self.store = store }
+    init(store: Store, app: URL = Bundle.main.bundleURL) {
+        self.store = store
+        installation = try? Installation(app: app, home: store.home)
+        checkVersion()
+    }
+
+    func checkVersion() {
+        installedVersion = try? installation?.installedVersion()
+    }
 
     func start(_ listener: Listener) {
         listener.start { [store] call in

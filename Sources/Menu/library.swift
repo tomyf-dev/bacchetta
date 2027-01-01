@@ -32,7 +32,6 @@ final class LibraryEditor {
     var skill = Skill()
     var error: String?
     var confirmingDelete = false
-    var copied = false
 
     init(store: Store) { self.store = store }
 
@@ -50,7 +49,6 @@ final class LibraryEditor {
         original = nil
         text = ""
         skill = Skill()
-        copied = false
         confirmingDelete = false
         error = nil
         do { items = try store.libraryItems() }
@@ -60,7 +58,6 @@ final class LibraryEditor {
     func edit(_ item: Engine.LibraryItem? = nil) {
         original = item
         error = nil
-        copied = false
         scope = .common
         text = ""
         skill = Skill()
@@ -82,34 +79,6 @@ final class LibraryEditor {
                 try store.save(tab == .memory ? .memory(scope: scope, text: text) : .skill(skill), replacing: original)
             }
             load()
-        } catch { self.error = (error as? Failure ?? .storage).message }
-    }
-
-    // A local, user-initiated copy. Never edit Codex configuration or trust a hook.
-    func hookSettings() throws -> String {
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/bacchetta").path
-        guard FileManager.default.isExecutableFile(atPath: helper) else {
-            throw Failure("Bacchetta.app から開いてください。")
-        }
-        func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let command = "/usr/bin/env " + quote("BACCHETTA_HOME=" + store.home) + " " + quote(helper) + " hook"
-        let handler: [String: Any] = ["type": "command", "command": command, "timeout": 5, "additionalContextLimit": 4096]
-        let config: [String: Any] = [
-            "UserPromptSubmit": [["hooks": [handler]]],
-            "SessionStart": [["matcher": "^(compact|fork|clear)$", "hooks": [handler]] as [String: Any]]
-        ]
-        let data = try JSONSerialization.data(withJSONObject: ["hooks": config], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    func copyHooks() {
-        do {
-            let json = try hookSettings()
-            let pasteboard = NSPasteboard.general
-            pasteboard.prepareForNewContents(with: .currentHostOnly)
-            guard pasteboard.setString(json, forType: .string) else { throw Failure("コピーできませんでした。") }
-            copied = true
-            error = nil
         } catch { self.error = (error as? Failure ?? .storage).message }
     }
 }
@@ -168,14 +137,6 @@ struct LibraryPanel: View {
                     }
                 }
             }
-            Divider()
-            HStack {
-                Label("Codex との連携", systemImage: "link").font(.callout.bold())
-                Spacer()
-                Button(editor.copied ? "コピーしました" : "フック設定をコピー") { editor.copyHooks() }
-            }
-            Text("パスを含む設定です。手元の hooks.json に統合し、Codex で内容を確認して承認してください。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
